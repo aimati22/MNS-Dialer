@@ -34,6 +34,8 @@ async function setup(db) {
     "CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
 ,
     "CREATE TABLE IF NOT EXISTS profiles (user_id INTEGER PRIMARY KEY, first TEXT, last TEXT, phone TEXT, country TEXT, address TEXT, skype TEXT, telegram TEXT, whatsapp TEXT, photo TEXT)"
+,
+    "CREATE TABLE IF NOT EXISTS numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE, price_micros INTEGER NOT NULL DEFAULT 0, company_id INTEGER, pending INTEGER NOT NULL DEFAULT 0)"
   ].map(q => db.prepare(q)));
 }
 
@@ -153,6 +155,33 @@ export async function platform(req, env, url) {
   const me = await who(req, env);
   if (!me) return fail("Please log in again", 401);
 
+  if (path === "numbers") {
+    const sup = me.role === "super", id = Number(b.id);
+    if (!sup && (me.role !== "admin" || me.status !== "active")) return fail("Not allowed", 403);
+    if (req.method === "POST") {
+      if (sup && b.action === "add") {
+        const num = String(b.number || "").replace(/[^\d+]/g, "");
+        if (num.length < 8) return fail("Enter a valid number");
+        await db.prepare("INSERT OR IGNORE INTO numbers (number, price_micros) VALUES (?,?)").bind(num, Math.max(0, Math.round(Number(b.price || 0) * 1e6))).run();
+      } else if (sup && b.action === "delete") await db.prepare("DELETE FROM numbers WHERE id = ?").bind(id).run();
+      else if (sup && b.action === "release") await db.prepare("UPDATE numbers SET company_id = NULL WHERE id = ?").bind(id).run();
+      else if (b.action === (sup ? "sell" : "buy")) {
+        const cid = sup ? Number(b.company) : me.company_id;
+        const res = await db.batch([
+          db.prepare("UPDATE numbers SET company_id = ?, pending = 1 WHERE id = ? AND company_id IS NULL AND price_micros <= (SELECT balance_micros FROM companies WHERE id = ?)").bind(cid, id, cid),
+          db.prepare("UPDATE companies SET balance_micros = balance_micros - COALESCE((SELECT price_micros FROM numbers WHERE id = ? AND pending = 1), 0) WHERE id = ?").bind(id, cid),
+          db.prepare("INSERT INTO transactions (company_id, type, amount_micros) SELECT company_id, 'number', -price_micros FROM numbers WHERE id = ? AND pending = 1").bind(id),
+          db.prepare("UPDATE numbers SET pending = 0 WHERE id = ?").bind(id)
+        ]);
+        if (!res[0].meta.changes) return fail("Not enough balance or number already sold");
+      } else return fail("Not allowed", 403);
+      await log(db, "Number " + b.action + " (" + (sup ? "admin" : "company " + me.company_id) + ")");
+      return json({ ok: true });
+    }
+    const q = "SELECT n.id, n.number, n.price_micros, n.company_id, c.name company FROM numbers n LEFT JOIN companies c ON c.id = n.company_id";
+    const r = sup ? await db.prepare(q).all() : await db.prepare(q + " WHERE n.company_id IS NULL OR n.company_id = ?").bind(me.company_id).all();
+    return json({ numbers: r.results });
+  }
   if (path === "profile") {
     const uid = me.role === "super" ? Number(b.id || url.searchParams.get("id") || 0) : me.id;
     if (req.method === "POST") { await putProfile(db, uid, b); await log(db, "Profile updated: user " + uid); return json({ ok: true }); }
@@ -246,7 +275,8 @@ export async function platform(req, env, url) {
     const leads = await db.prepare("SELECT l.id, l.name, l.phone, l.status, l.updated_at, c.name company FROM crm_leads l LEFT JOIN companies c ON c.id = l.company_id ORDER BY l.id DESC LIMIT 500").all();
     const dnc = await db.prepare("SELECT d.company_id, d.phone, d.created_at, c.name company FROM dnc d LEFT JOIN companies c ON c.id = d.company_id LIMIT 500").all();
     const dep = await db.prepare("SELECT COALESCE(SUM(amount_micros),0) n FROM transactions WHERE amount_micros > 0").first();
-    return json({ leads: leads.results, dnc: dnc.results, deposits: dep.n, role: "super", photo: pic && pic.photo, companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
+    const report = await db.prepare("SELECT c.name, (SELECT COUNT(*) FROM crm_leads WHERE company_id = c.id) leads, (SELECT SUM(status = 'Appointment') FROM crm_leads WHERE company_id = c.id) appts, (SELECT SUM(status = 'Sold') FROM crm_leads WHERE company_id = c.id) sold, (SELECT COUNT(*) FROM numbers WHERE company_id = c.id) numbers, (SELECT COALESCE(SUM(amount_micros),0) FROM transactions WHERE company_id = c.id AND amount_micros > 0) added, (SELECT COALESCE(SUM(amount_micros),0) FROM transactions WHERE company_id = c.id AND amount_micros < 0) spent FROM companies c").all();
+    return json({ report: report.results, leads: leads.results, dnc: dnc.results, deposits: dep.n, role: "super", photo: pic && pic.photo, companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
   }
 
   if (path === "leads") {
@@ -334,6 +364,20 @@ header{display:flex;gap:8px;align-items:center;position:relative;margin-bottom:1
 .strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin:14px 0;border:1px solid #eef0f4;border-radius:10px}.strip>div{padding:14px;border-right:1px solid #eef0f4}.strip b{font-size:24px}.strip hr{height:4px;border:0;background:#e5e7eb}
 .ch text{font-size:10px;fill:#94a3b8}.badge{background:#ef4444;color:#fff;border-radius:20px;padding:1px 8px;font-size:12px}nav button svg{vertical-align:middle}.avatar img{width:100%;height:100%;border-radius:50%}
 .shell button.gray{background:#eef2f7;color:#334155}.shell nav button:hover{background:#ffe4e6}
+.shell{font-size:13px;background:#fff}.shell input,.shell select,.shell textarea,.shell button{font-size:13px;padding:7px 10px;border-radius:5px}
+.shell nav{width:200px;padding:0;text-align:left}.shell nav h2{text-align:center;font-size:16px;margin:18px 0}.shell nav h2 img{width:64px;height:64px;border-radius:50%;display:block;margin:0 auto 6px}
+.shell nav button{margin:0;border-radius:0;padding:10px 18px;border-left:4px solid transparent}.shell nav button.on{background:#f8f9fb;color:#111;border-left-color:#ec4899}
+.me{text-align:center;padding:18px;border-top:1px solid #eee;margin-top:20px}.me .avatar{margin:0 auto 6px;display:flex;align-items:center;justify-content:center;background:#fce7f3;overflow:hidden;width:56px;height:56px}
+.shell main{padding:0 22px 22px;background:#fff}.shell header{border-bottom:1px solid #eee;margin:0 -22px 14px;padding:8px 18px;color:#64748b}
+.shell button.ic{background:none;color:#64748b;padding:5px;margin:0}sup{color:#ef4444}.shell .avatar{width:34px;height:34px;padding:0;overflow:hidden}
+.title{font-weight:400;color:#64748b;font-size:20px;margin:6px 0 14px}
+.shell .card{border-radius:4px;box-shadow:none;padding:16px}.shell .card:hover{box-shadow:inset 0 -2px 8px #f43f5e33}
+.strip{border:0;margin:8px 0}.strip>div{border:0;color:#94a3b8}.strip b{font-size:20px;font-weight:400;color:#334155}.strip hr{height:2px;width:36px;margin:8px 0 0}
+.ch{max-height:260px}.ch path{stroke-width:1.6}.ch circle{r:2.2}.ch text{font-size:8px}
+.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:4px 14px;max-width:900px}.form h3,.form p,.form textarea,.form .logo{grid-column:1/-1}.form button{justify-self:start}.form .logo{justify-self:center}
+.shell table{font-size:13px}.shell th{color:#94a3b8;font-weight:500}.shell td button{padding:4px 8px;font-size:12px}.period select{padding:6px}
+.mini nav{width:58px}.mini nav .me,.mini nav h2 i{display:none}.mini nav h2 img{width:34px;height:34px}
+@media(max-width:700px){.shell nav,.mini nav{width:100%}.me{display:none}.shell header{flex-wrap:wrap}}
 </style></head><body><div id="app"></div><script>
 var app=document.getElementById("app"),T=sessionStorage.getItem("t")||localStorage.getItem("t"),D,tab="Dashboard";
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return "&#"+c.charCodeAt(0)+";"})}
@@ -360,7 +404,7 @@ function forgot(){alert("Please contact your administrator to reset your passwor
 async function signup(){if(await api("signup",{company:val("sc"),email:val("se"),password:val("sp"),terms:document.getElementById("tm").checked,marketing:document.getElementById("mk").checked,captcha:CFG.cap})){alert("Account created. Waiting for approval.");auth()}}
 async function load(){D=await api("me");if(!D)return;L=[];if(D.role!=="super"&&D.status==="active"){var r=await api("leads");if(r)L=r.leads}draw()}
 function go(t){tab=t;draw()}
-function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Users","All Leads","DNC","Transactions","Activity","Settings","Profile"]:D.role==="admin"?["Dashboard","Leads","Agents","Transactions","Profile"]:["Dashboard","Leads","Profile"],h="<h1>"+tab+"</h1>";
+function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Users","Numbers","Reports","All Leads","DNC","Transactions","Activity","Settings","Profile"]:D.role==="admin"?["Dashboard","Leads","Agents","Numbers","Transactions","Profile"]:["Dashboard","Leads","Profile"],h="<h1>"+tab+"</h1>";
 if(tab==="Dashboard")h+=dash(S);
 if(tab==="Leads"){if(D.role==="admin")h+=card('<h3>Import leads</h3><p>One per line: name,phone. Max 400.</p><input type="file" accept=".csv,.txt" onchange="readFile(this)"><textarea id="lt" rows="5" placeholder="John Smith,+15551234567"></textarea><select id="la"><option value="">Unassigned</option>'+D.agents.map(function(a){return '<option value="'+Number(a.id)+'">'+esc(a.name||a.email)+'</option>'}).join("")+'</select>'+btn("Import","imp()"));
 h+=table(["Name","Phone","Status","Notes","Actions"],L.map(function(l){var i=Number(l.id);return [esc(l.name),esc(l.phone),'<select id="s'+i+'">'+["New","No Answer","Callback","Interested","Appointment","Sold","Not Interested","Do Not Call"].map(function(x){return '<option'+(x===l.status?" selected":"")+'>'+x+'</option>'}).join("")+'</select>','<input id="n'+i+'" value="'+esc(l.notes)+'">',btn("Save","save("+i+")")+(D.role==="admin"?btn("Delete","rm("+i+")","red"):"")]}))}
@@ -464,10 +508,36 @@ if(K){if(K[0]){all=D[K[0]];D[K[0]]=within(all||[],K[1],s[0],s[1])}else L=within(
 baseDraw();if(K&&K[0])D[K[0]]=all;L=L0;
 var m=document.querySelector("main");if(!m)return;
 if(K)m.querySelector("header").insertAdjacentHTML("afterend",dates());
-document.querySelectorAll("nav button").forEach(function(b){var t=b.title;b.innerHTML='<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="'+SVG[t]+'"/></svg> <i>'+t+'</i>'});
+document.querySelectorAll("nav button[title]").forEach(function(b){var t=b.title;b.innerHTML='<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="'+SVG[t]+'"/></svg> <i>'+t+'</i>'});
 if(D.photo)m.querySelector(".avatar").innerHTML='<img src="'+esc(D.photo)+'" alt="">';
 if(tab==="Profile")m.insertAdjacentHTML("beforeend",card('<img id="pimg" class="logo" src="'+esc(PHOTO)+'" alt="Photo"><br><input type="file" accept="image/*" onchange="photo(this)"><p>'+esc(P.email||"Super Admin")+'</p>'+fields("p",P)+btn("Save profile","saveProfile()")))};
 var baseGo=go;go=function(t){if(t==="Profile")openProfile();else baseGo(t)};
+var NUM=[];
+var baseLoad=load;
+load=async function(){await baseLoad();if(D&&(D.role==="super"||(D.role==="admin"&&D.status==="active"))){var r=await api("numbers");if(r){NUM=r.numbers;draw()}}};
+curve=function(p){return "M"+p.join("L")};
+var baseChart=chart;
+chart=function(series,keys){var s=span();if(s[0]===s[1]&&MODE==="v"){var all=within(D.role==="super"?D.leads:L,"updated_at",s[0],s[0]),st=["","Appointment","Callback","Sold"];keys=[];for(var h=0;h<24;h++)keys.push("     "+h+"h");series.forEach(function(x,j){x.d=keys.map(function(k,h){return all.filter(function(l){return (!st[j]||l.status===st[j])&&new Date(l.updated_at.replace(" ","T")+"Z").getHours()===h}).length})})}return baseChart(series,keys)};
+function icon(d){return '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6"><path d="'+d+'"/></svg>'}
+SVG.Numbers="M5 3h4l2 5-3 2c1 3 3 5 6 6l2-3 5 2v4c0 1-1 2-2 2C10 21 3 14 3 5c0-1 1-2 2-2z";SVG.Reports="M4 20V10M10 20V4M16 20v-7M22 20H2";
+function full(){if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen()}
+function numAdd(){send("numbers",{action:"add",number:val("nn"),price:val("npr")})}
+function numAct(a,id){if(confirm("Are you sure?"))send("numbers",{action:a,id:id,company:a==="sell"?val("sel"+id):0})}
+function numbersView(){var S=D.role==="super";return (S?card("<h3>Add number to stock</h3>"+inp("nn","+15551234567")+inp("npr","Selling price (USD)","number")+btn("Add number","numAdd()")):"")+table(["Number","Price","Owner","Action"],NUM.map(function(n){var i=Number(n.id);return [esc(n.number),money(n.price_micros),n.company_id?esc(n.company||"Yours"):"Available",S?(n.company_id?btn("Release","numAct('release',"+i+")","gray"):pick("sel"+i)+btn("Sell","numAct('sell',"+i+")"))+btn("Delete","numAct('delete',"+i+")","red"):(n.company_id?"Owned":btn("Buy","numAct('buy',"+i+")"))]}))}
+function reportsView(){return table(["Company (all time)","Leads","Appointments","Sold","Numbers","Money added","Spent"],D.report.map(function(r){return [esc(r.name),r.leads,r.appts||0,r.sold||0,r.numbers,money(r.added),money(-r.spent)]}))}
+var draw1=draw;
+draw=function(){draw1();var m=document.querySelector("main");if(!m)return;var S=D.role==="super";
+if(tab==="Numbers")m.insertAdjacentHTML("beforeend",numbersView());
+if(tab==="Reports")m.insertAdjacentHTML("beforeend",reportsView());
+var bal=S?D.companies.reduce(function(a,c){return a+c.balance_micros},0)/1e6:D.balance,who=S?"Super Admin":D.company,av=D.photo?'<img src="'+esc(D.photo)+'" alt="">':esc(who.charAt(0).toUpperCase());
+var h=m.querySelector("header");
+h.innerHTML='<button class="ic" onclick="mini()">'+icon("M3 5h18M9 12h12M3 19h18M3 9l3 3-3 3")+'</button><span class="sp"></span><button class="ic" onclick="full()">'+icon("M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7")+'</button><span>'+(S?"Client balances":"Balance")+': <b>$'+bal.toFixed(2)+'</b></span><button class="ic" onclick="load()">'+icon("M20 11a8 8 0 10-2 6M20 4v7h-7")+'</button><button class="ic" onclick="toggleBox(\'nb\')">'+icon("M6 16V10a6 6 0 0112 0v6l2 2H4zM10 21h4")+(notes().length?'<sup>'+notes().length+'</sup>':"")+'</button><button class="ic" onclick="help()">Help</button><span>'+esc(who)+'</span><button class="avatar" onclick="openProfile()">'+av+'</button><div id="nb" class="drop" hidden>'+(notes().join("<hr>")||"No notifications")+'</div>';
+h.insertAdjacentHTML("afterend",'<h2 class="title">'+tab+'</h2>');
+var nav=document.querySelector("nav");nav.querySelector("h2").innerHTML=(LOGO?'<img src="'+LOGO+'" alt="">':"")+' <i>MNS Dialer</i>';
+nav.querySelectorAll("button").forEach(function(b){if(b.textContent.trim()==="Refresh")b.remove()});
+nav.insertAdjacentHTML("beforeend",'<div class="me"><div class="avatar">'+av+'</div><b>'+esc(who)+'</b><br><small>'+esc(D.role)+'</small></div>');
+m.querySelectorAll(".card").forEach(function(c){if(!c.querySelector("table,svg.ch")&&c.querySelectorAll("input,select").length>1)c.classList.add("form")});
+m.querySelectorAll("input").forEach(function(i){i.autocomplete=i.type==="password"?"new-password":"off"})};
 var H=location.hash.slice(1);if(H){history.replaceState(null,"","/app");var P=new URLSearchParams(H);if(P.get("t")){T=P.get("t");sessionStorage.setItem("t",T)}if(P.get("e"))alert(P.get("e"))}
 T?load():auth();
 </script></body></html>`;
