@@ -1,0 +1,8 @@
+name = "mnsbpo"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "crm_db"
+database_id = "fe470077-258f-4b90-83cb-b05546dc177a"
