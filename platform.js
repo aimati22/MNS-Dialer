@@ -223,7 +223,7 @@ export async function platform(req, env, url) {
     const users = await db.prepare("SELECT u.id, u.company_id, u.email, u.role, u.active, c.name FROM users u JOIN companies c ON c.id = u.company_id ORDER BY u.id DESC LIMIT 500").all();
     const logs = await db.prepare("SELECT text, created_at FROM logs ORDER BY id DESC LIMIT 100").all();
     const n = await db.prepare("SELECT COUNT(*) n FROM crm_leads").first();
-    const leads = await db.prepare("SELECT l.id, l.name, l.phone, l.status, c.name company FROM crm_leads l LEFT JOIN companies c ON c.id = l.company_id ORDER BY l.id DESC LIMIT 500").all();
+    const leads = await db.prepare("SELECT l.id, l.name, l.phone, l.status, l.updated_at, c.name company FROM crm_leads l LEFT JOIN companies c ON c.id = l.company_id ORDER BY l.id DESC LIMIT 500").all();
     const dnc = await db.prepare("SELECT d.company_id, d.phone, c.name company FROM dnc d LEFT JOIN companies c ON c.id = d.company_id LIMIT 500").all();
     const dep = await db.prepare("SELECT COALESCE(SUM(amount_micros),0) n FROM transactions WHERE amount_micros > 0").first();
     return json({ leads: leads.results, dnc: dnc.results, deposits: dep.n, role: "super", companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
@@ -295,10 +295,21 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px s
 .sb{display:block;border:1px solid #38bdf866;border-radius:10px;padding:11px;margin:8px 0;text-decoration:none;color:#fff}.wide{width:100%;margin:8px 0;padding:12px}
 label{display:block;text-align:left;margin:8px 0;font-size:14px}label input{width:auto}
 .auth .box,.card,nav button{transition:.25s ease}
-.auth .box:hover,.card:hover{border-color:#fda4af;background:linear-gradient(155deg,rgba(244,63,94,.18),rgba(15,23,42,.65));box-shadow:inset 0 -4px 18px rgba(244,63,94,.68),0 14px 38px rgba(225,29,72,.36)}
+.auth .box:hover{border-color:#fda4af;background:linear-gradient(155deg,rgba(244,63,94,.18),rgba(15,23,42,.65));box-shadow:inset 0 -4px 18px rgba(244,63,94,.68),0 14px 38px rgba(225,29,72,.36)}
 nav button:hover{background:rgba(244,63,94,.22);box-shadow:inset 0 -4px 14px rgba(244,63,94,.65)}
 .tabs,.row{display:flex;gap:8px;align-items:center;justify-content:space-between}.tabs button{flex:1;background:#0a0f1f}.tabs button.on{background:#4f46e5}
 .pw{position:relative}.pw span{position:absolute;right:12px;top:15px;cursor:pointer}.or{margin:16px 0 8px;font-size:12px;color:#94a3b8}.row .sb{flex:1}.row label{margin:4px 0}
+@keyframes shake{20%,60%{transform:translateX(-5px)}40%,80%{transform:translateX(5px)}}
+button.hit,.sb.hit,nav button.hit{animation:shake .4s;background:#e11d48!important;color:#fff!important}
+.small{font-size:13px;margin:14px 0 0}
+.shell{background:#f3f5f9;color:#1f2937}.shell nav{background:#fff;border-color:#e5e7eb}.shell nav button{background:none;color:#475569;box-shadow:none}.shell nav button.on{background:#e0edff;color:#2563eb}
+.shell nav i{font-style:normal}.mini nav{width:74px;padding:10px}.mini nav i{display:none}
+.shell .card{background:#fff;border-color:#e5e7eb;box-shadow:0 2px 10px #0f172a0d}.shell .card:hover{box-shadow:inset 0 -3px 12px #f43f5e55,0 6px 18px #e11d4822}
+.shell input,.shell select,.shell textarea{background:#fff;color:#111827;border-color:#d1d5db}.shell td,.shell th{border-color:#eef0f4}.shell .big{color:#111827}.shell a{color:#2563eb}
+header{display:flex;gap:8px;align-items:center;position:relative;margin-bottom:16px}.sp{flex:1}header .ghost{background:#fff;color:#334155;border:1px solid #e5e7eb}.avatar{border-radius:50%;width:40px;height:40px;padding:0}
+.drop{position:absolute;right:0;top:48px;z-index:5;background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:14px;box-shadow:0 10px 30px #0002;max-width:300px}
+.period{text-align:right}.period select{width:auto}.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+@media(max-width:700px){.mini nav{width:100%}}
 </style></head><body><div id="app"></div><script>
 var app=document.getElementById("app"),T=sessionStorage.getItem("t")||localStorage.getItem("t"),D,tab="Dashboard";
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return "&#"+c.charCodeAt(0)+";"})}
@@ -314,11 +325,10 @@ function out(){localStorage.removeItem("t");sessionStorage.removeItem("st");T=nu
 var CFG={};
 var LOGO="https://i.postimg.cc/52LkdnSV/Hacker-(2).png";
 async function auth(s){CFG=await (await fetch("/app/config")).json();
-var tabs='<div class="tabs"><button class="'+(s?"":"on")+'" onclick="auth()">Login</button><button class="'+(s?"on":"")+'" onclick="auth(1)">Sign Up</button></div>';
 var pass=function(i){return '<div class="pw">'+inp(i,"Password","password")+'<span onclick="eye(\''+i+'\')">👁</span></div>'};
 var f=s?inp("sc","Company name")+inp("se","Email address")+pass("sp")+'<label><input type="checkbox" id="tm"> I agree to the <a href="/app/terms" target="_blank">Terms</a> and <a href="/app/privacy" target="_blank">Privacy Policy</a></label><label><input type="checkbox" id="mk"> Send me marketing emails</label><div id="cap"></div>'+btn("Create account","signup()","wide"):inp("le","Email address")+pass("lp")+'<div class="row"><label><input type="checkbox" id="rm"> Remember me</label><a href="#" onclick="forgot();return false">Forgot password?</a></div>'+btn("Login to Portal","login()","wide");
 var social='<div class="or">OR CONTINUE WITH</div><div class="row"><a class="sb" href="/app/oauth/google">Google</a><a class="sb" href="/app/oauth/github">GitHub</a></div>';
-app.innerHTML='<div class="auth"><div class="box">'+(LOGO?'<img class="logo" src="'+LOGO+'" alt="">':'')+'<h2>MNS Dialer Login</h2>'+tabs+f+social+'</div></div>';
+app.innerHTML='<div class="auth"><div class="box">'+(LOGO?'<img class="logo" src="'+LOGO+'" alt="">':'')+'<h2>MNS Dialer Login</h2>'+f+social+'<p class="small">'+(s?'Already have an account? <a href="#" onclick="auth();return false">Log in</a>':(CFG.signups?'New here? <a href="#" onclick="auth(1);return false">Create account</a>':''))+'</p></div></div>';
 if(s&&CFG.site){var render=function(){turnstile.render("#cap",{sitekey:CFG.site,callback:function(t){CFG.cap=t}})};if(window.turnstile)render();else{var j=document.createElement("script");j.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";j.onload=render;document.head.appendChild(j)}}}
 async function login(){var d=await api("login",{email:val("le"),password:val("lp")});if(d){T=d.token;sessionStorage.setItem("t",T);try{if(document.getElementById("rm").checked)localStorage.setItem("t",T);else localStorage.removeItem("t")}catch(e){}load()}}
 function eye(i){var x=document.getElementById(i);x.type=x.type==="password"?"text":"password"}
@@ -327,8 +337,7 @@ async function signup(){if(await api("signup",{company:val("sc"),email:val("se")
 async function load(){D=await api("me");if(!D)return;L=[];if(D.role!=="super"&&D.status==="active"){var r=await api("leads");if(r)L=r.leads}draw()}
 function go(t){tab=t;draw()}
 function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Users","All Leads","DNC","Transactions","Activity","Settings"]:D.role==="admin"?["Dashboard","Leads","Agents","Transactions"]:["Dashboard","Leads"],h="<h1>"+tab+"</h1>";
-if(tab==="Dashboard"){if(S){var c=D.companies;h+='<div class="grid">'+stat(c.length,"Companies")+stat(c.filter(function(x){return x.status==="pending"}).length,"Waiting approval")+stat(money(c.reduce(function(a,x){return a+x.balance_micros},0)),"Total balance")+stat(c.reduce(function(a,x){return a+x.agents},0),"Agents")+'</div>'}
-else h+='<div class="grid">'+stat("$"+D.balance.toFixed(2),"Balance")+stat("$"+D.rate,"Rate per minute")+stat(esc(D.status),esc(D.company))+stat(L.length,"Leads")+stat(count("Appointment"),"Appointments")+stat(count("Sold"),"Sold")+'</div>'}
+if(tab==="Dashboard")h+=dash(S);
 if(tab==="Leads"){if(D.role==="admin")h+=card('<h3>Import leads</h3><p>One per line: name,phone. Max 400.</p><input type="file" accept=".csv,.txt" onchange="readFile(this)"><textarea id="lt" rows="5" placeholder="John Smith,+15551234567"></textarea><select id="la"><option value="">Unassigned</option>'+D.agents.map(function(a){return '<option value="'+Number(a.id)+'">'+esc(a.name||a.email)+'</option>'}).join("")+'</select>'+btn("Import","imp()"));
 h+=table(["Name","Phone","Status","Notes","Actions"],L.map(function(l){var i=Number(l.id);return [esc(l.name),esc(l.phone),'<select id="s'+i+'">'+["New","No Answer","Callback","Interested","Appointment","Sold","Not Interested","Do Not Call"].map(function(x){return '<option'+(x===l.status?" selected":"")+'>'+x+'</option>'}).join("")+'</select>','<input id="n'+i+'" value="'+esc(l.notes)+'">',btn("Save","save("+i+")")+(D.role==="admin"?btn("Delete","rm("+i+")","red"):"")]}))}
 if(tab==="Companies"){h+=card("<h3>Add company</h3>"+inp("nc","Company name")+inp("ne","Admin email")+inp("np","Password (8+)","password")+btn("Create","create()"));
@@ -341,11 +350,12 @@ if(tab==="All Leads")h+='<input placeholder="Search leads..." oninput="find(this
 if(tab==="DNC")h+=card("<h3>Block a number</h3>"+pick("dc")+inp("dp","Phone number")+btn("Add to DNC","dncAdd()"))+table(["Company","Phone",""],D.dnc.map(function(x){return [esc(x.company),esc(x.phone),btn("Remove","dncDel("+Number(x.company_id)+",'"+Number(x.phone)+"')","red")]}));
 if(tab==="Activity")h+=table(["Date (UTC)","Event"],D.logs.map(function(l){return [esc(l.created_at),esc(l.text)]}));
 if(tab==="Settings")h+=card('<h3>Platform settings</h3>New sign ups<select id="so"><option value="on">Open</option><option value="off"'+(D.st.signups==="off"?" selected":"")+'>Closed</option></select>Default rate per minute (USD)<input id="sr" type="number" value="'+esc(D.st.default_rate)+'">Notice shown to all companies<input id="sn" value="'+esc(D.st.notice)+'">'+btn("Save settings","saveSet()"));
-if(S&&tab==="Dashboard")h+='<div class="grid">'+stat(D.leadCount,"Total leads")+stat(D.users.length,"Users")+stat(money(D.deposits),"Total added")+'</div>';
 if(!S&&D.notice)h=card(esc(D.notice))+h;
 if(S&&tab==="Companies")h='<input placeholder="Search companies..." oninput="find(this.value)">'+h+btn("Export CSV","csv()");
 if(tab==="Transactions")h+=table(S?["Date (UTC)","Company","Amount"]:["Date (UTC)","Amount"],D.tx.map(function(t){var r=[esc(t.created_at),money(t.amount_micros)];if(S)r.splice(1,0,esc(t.name||"Deleted"));return r}));
-app.innerHTML='<div class="shell"><nav><h2>Dialer</h2>'+tabs.map(function(t){return btn(t,"go('"+t+"')",t===tab?"on":"")}).join("")+(sessionStorage.getItem("st")?btn("Back to Super Admin","back()","red"):"")+btn("Refresh","load()")+btn("Log out","out()")+'</nav><main>'+h+'</main></div>'}
+var IC={Dashboard:"📊",Companies:"🏢",Users:"👥","All Leads":"📇",DNC:"⛔",Transactions:"💳",Activity:"🕘",Settings:"⚙️",Leads:"📇",Agents:"🎧"};
+h='<header><button class="ghost" onclick="mini()">☰</button><b>'+tab+'</b><span class="sp"></span><button class="ghost" onclick="toggleBox(\'nb\')">🔔 '+notes().length+'</button><button class="ghost" onclick="help()">❓ Help</button><button class="avatar" onclick="toggleBox(\'um\')">'+(S?"S":esc((D.company||"U").charAt(0).toUpperCase()))+'</button><div id="nb" class="drop" hidden>'+notes().join("<hr>")+'</div><div id="um" class="drop" hidden>'+(S?"Super Admin":esc(D.company))+"<br>"+btn("Log out","out()")+'</div></header>'+h.replace("<h1>"+tab+"</h1>","");
+app.innerHTML='<div class="shell'+(MINI?" mini":"")+'"><nav><h2>📞</h2>'+tabs.map(function(t){return '<button title="'+t+'" class="'+(t===tab?"on":"")+'" onclick="go(\''+t+'\')">'+IC[t]+' <i>'+t+'</i></button>'}).join("")+(sessionStorage.getItem("st")?btn("Back to Super Admin","back()","red"):"")+btn("Refresh","load()")+btn("Log out","out()")+'</nav><main>'+h+'</main></div>';if(LAST)document.querySelectorAll("nav button").forEach(function(x){if(x.textContent===LAST)x.classList.add("hit")});LAST=""}
 function count(s){return L.filter(function(l){return l.status===s}).length}
 function readFile(f){var r=new FileReader();r.onload=function(){document.getElementById("lt").value=r.result};r.readAsText(f.files[0])}
 async function imp(){var d=await api("leads",{action:"import",text:val("lt"),agent:val("la")});if(d){alert("Added "+d.added+", skipped "+d.skipped);load()}}
@@ -366,6 +376,23 @@ function newAgent(){send("newagent",{company:val("xc"),name:val("xn"),email:val(
 function xl(id){if(confirm("Delete this lead?"))send("xlead",{id:id})}
 function dncAdd(){send("dnc",{company:val("dc"),phone:val("dp")})}
 function dncDel(c,n){if(confirm("Remove from DNC?"))send("dnc",{company:c,phone:n,remove:1})}
+var DAYS=30,MINI=window.innerWidth<700,LAST="";
+function mini(){MINI=!MINI;draw()}
+function toggleBox(i){var x=document.getElementById(i);x.hidden=!x.hidden}
+function help(){alert("Need help? Contact your administrator or support.")}
+function setDays(v){DAYS=Number(v);draw()}
+function since(list,k){var t=new Date(Date.now()-(DAYS-1)*864e5).toISOString().slice(0,10);return list.filter(function(x){return String(x[k]).slice(0,10)>=t})}
+function notes(){var n=[];if(D.role==="super"){var p=D.companies.filter(function(c){return c.status==="pending"}).length;if(p)n.push(p+" companies waiting for approval");D.logs.slice(0,5).forEach(function(l){n.push(esc(l.text))})}else{if(D.notice)n.push(esc(D.notice));if(D.status!=="active")n.push("Your account is "+esc(D.status));if(D.role==="admin"&&D.balance<5)n.push("Low balance: $"+D.balance.toFixed(2));var c=count("Callback");if(c)n.push(c+" callbacks waiting")}return n}
+function chart(list){var cols=["#38bdf8","#22c55e","#ef4444"],sets=[function(){return true},function(x){return x.status==="Appointment"},function(x){return x.status==="Sold"}],keys=[],i;for(i=DAYS-1;i>=0;i--)keys.push(new Date(Date.now()-i*864e5).toISOString().slice(0,10));
+var data=sets.map(function(f){return keys.map(function(k){return list.filter(function(x){return f(x)&&String(x.updated_at).slice(0,10)===k}).length})}),max=Math.max.apply(null,data[0].concat(1));
+var svg='<svg viewBox="0 0 600 180" width="100%">'+[10,90,170].map(function(y){return '<line x1="0" x2="600" y1="'+y+'" y2="'+y+'" stroke="#e5e7eb"/>'}).join("")+data.map(function(d,j){return '<polyline fill="none" stroke="'+cols[j]+'" stroke-width="2.5" points="'+d.map(function(v,k){return (k*600/Math.max(DAYS-1,1))+","+(170-v*160/max)}).join(" ")+'"/>'}).join("")+'</svg>';
+return card('<b>Lead activity</b> <small>max '+max+' per day · <span style="color:#38bdf8">● Updated</span> <span style="color:#22c55e">● Appointments</span> <span style="color:#ef4444">● Sold</span></small>'+svg+'<small>'+keys[0]+' → '+keys[DAYS-1]+' (UTC)</small>')}
+function dash(S){var all=S?D.leads:L,l=since(all,"updated_at"),c=function(s){return l.filter(function(x){return x.status===s}).length};
+var k=S?[[D.companies.length,"Companies"],[D.users.length,"Users"],[D.leadCount,"Total leads"],[money(D.deposits),"Total added"],[c("Appointment"),"Appointments"],[c("Sold"),"Sold"]]:[["$"+D.balance.toFixed(2),"Balance"],["$"+D.rate,"Rate / min"],[l.length,"Leads"],[c("Callback"),"Callbacks"],[c("Appointment"),"Appointments"],[c("Sold"),"Sold"]];
+var cl=["#38bdf8","#22c55e","#facc15","#ef4444","#a78bfa","#14b8a6"];
+var pend=S?D.companies.filter(function(x){return x.status==="pending"}).map(function(x){return "<p>"+esc(x.name)+" "+btn("Approve","co("+Number(x.id)+",{status:'active'})")+"</p>"}):all.filter(function(x){return x.status==="Callback"}).slice(0,8).map(function(x){return "<p>"+esc(x.name)+" · "+esc(x.phone)+"</p>"});
+return '<div class="period"><select onchange="setDays(this.value)">'+[[7,"Last 7 days"],[30,"Last 30 days"],[90,"Last 90 days"]].map(function(o){return '<option value="'+o[0]+'"'+(o[0]===DAYS?" selected":"")+'>'+o[1]+'</option>'}).join("")+'</select></div><div class="grid">'+k.map(function(x,i){return card('<div class="big">'+x[0]+'</div>'+x[1]+'<div style="height:4px;border-radius:4px;margin-top:8px;background:'+cl[i]+'"></div>')}).join("")+'</div>'+chart(all)+'<div class="two">'+card("<b>"+(S?"Pending approvals":"Pending callbacks")+"</b>"+(pend.join("")||"<p>Nothing pending</p>"))+card("<b>Notifications</b><p>"+(notes().join("</p><p>")||"No notifications")+"</p>")+'</div>'}
+document.addEventListener("click",function(e){var x=e.target.closest("button,.sb");if(!x)return;LAST=x.closest("nav")?x.textContent:"";x.classList.remove("hit");void x.offsetWidth;x.classList.add("hit");setTimeout(function(){x.classList.remove("hit")},500)},true);
 async function co(id,x){x.id=id;if(await api("company",x))load()}
 function ask(id,k,q){var v=prompt(q);if(v){var x={};x[k]=v;co(id,x)}}
 function del(id){if(confirm("Delete this company and all its users?"))co(id,{action:"delete"})}
