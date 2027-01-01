@@ -18,6 +18,10 @@ async function who(req, env) {
   const [id, exp, sig] = (req.headers.get("x-token") || "").split(".");
   if (!sig || !(Number(exp) > Date.now()) || sig !== await sign(id + "." + exp, env.SESSION_SECRET)) return null;
   if (id === "0") return { id: 0, role: "super" };
+  if (Number(id) < 0) {
+    const x = await env.DB.prepare("SELECT name FROM supers WHERE id = ? AND active = 1").bind(-Number(id)).first();
+    return x ? { id: Number(id), role: "super", name: x.name } : null;
+  }
   return env.DB.prepare("SELECT u.id, u.role, u.company_id, c.status, c.name company, c.balance_micros, c.rate_micros_per_min FROM users u JOIN companies c ON c.id = u.company_id WHERE u.id = ? AND u.active = 1").bind(id).first();
 }
 
@@ -38,6 +42,10 @@ async function setup(db) {
     "CREATE TABLE IF NOT EXISTS numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE, price_micros INTEGER NOT NULL DEFAULT 0, company_id INTEGER, pending INTEGER NOT NULL DEFAULT 0)"
 ,
     "CREATE TABLE IF NOT EXISTS affiliates (company_id INTEGER PRIMARY KEY, code TEXT)"
+,
+    "CREATE TABLE IF NOT EXISTS supers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, email TEXT UNIQUE, password_hash TEXT, password_salt TEXT, active INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS managers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, email TEXT, photo TEXT)",
+    "CREATE TABLE IF NOT EXISTS manager_of (company_id INTEGER PRIMARY KEY, manager_id INTEGER)"
   ].map(q => db.prepare(q)));
 }
 
@@ -106,6 +114,8 @@ async function putProfile(db, uid, b) {
 }
 const saveFor = async (db, b) => { const u = await db.prepare("SELECT id FROM users WHERE email = ?").bind(String(b.email).trim().toLowerCase()).first(); if (u) await putProfile(db, u.id, b); };
 
+const social = st => Object.fromEntries(["facebook", "skype", "instagram", "telegram", "whatsapp"].map(k => [k, st["social_" + k] || ""]));
+
 export async function platform(req, env, url) {
   if (url.pathname === "/app") return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
   if (!env.DB || !env.SESSION_SECRET || !env.SUPER_ADMIN_PASS) return fail("Server setup missing", 500);
@@ -149,6 +159,8 @@ export async function platform(req, env, url) {
   if (path === "login" && req.method === "POST") {
     const email = String(b.email || "").trim().toLowerCase();
     if (email === "admin") return b.password === env.SUPER_ADMIN_PASS ? json({ token: await token(0, env) }) : fail("Wrong password", 401);
+    const su = await db.prepare("SELECT * FROM supers WHERE email = ? AND active = 1").bind(email).first();
+    if (su) return su.password_hash === await hashPass(String(b.password || ""), su.password_salt) ? json({ token: await token(-su.id, env) }) : fail("Wrong email or password", 401);
     const u = await db.prepare("SELECT * FROM users WHERE email = ? AND active = 1").bind(email).first();
     if (!u || u.password_hash !== await hashPass(String(b.password || ""), u.password_salt)) return fail("Wrong email or password", 401);
     return json({ token: await token(u.id, env) });
@@ -185,7 +197,7 @@ export async function platform(req, env, url) {
     return json({ numbers: r.results });
   }
   if (path === "profile") {
-    const uid = me.role === "super" ? Number(b.id || url.searchParams.get("id") || 0) : me.id;
+    const uid = me.role === "super" ? Number(b.id || url.searchParams.get("id") || me.id) : me.id;
     if (req.method === "POST") { await putProfile(db, uid, b); await log(db, "Profile updated: user " + uid); return json({ ok: true }); }
     const p = await db.prepare("SELECT * FROM profiles WHERE user_id = ?").bind(uid).first();
     const u = await db.prepare("SELECT email FROM users WHERE id = ?").bind(uid).first();
@@ -228,6 +240,44 @@ export async function platform(req, env, url) {
       const gone = await db.prepare("SELECT company_id, SUM(CASE WHEN type = 'manual' AND amount_micros > 0 THEN amount_micros ELSE 0 END) added, SUM(CASE WHEN type = 'manual' AND amount_micros < 0 THEN amount_micros ELSE 0 END) deducted, SUM(CASE WHEN type = 'number' THEN amount_micros ELSE 0 END) numspend FROM transactions WHERE company_id NOT IN (SELECT id FROM companies) AND created_at BETWEEN ?1 AND ?2 GROUP BY company_id").bind(...range).all();
       const ledger = await db.prepare("SELECT id, company_id, type, amount_micros, created_at FROM transactions ORDER BY id").all();
       return json({ rows: rows.results, gone: gone.results, tx: ledger.results });
+    }
+    if (path === "team") {
+      const st2 = await settings(db);
+      if (req.method !== "POST") {
+        const mg = await db.prepare("SELECT id, name, email FROM managers").all(), as_ = await db.prepare("SELECT company_id, manager_id FROM manager_of").all();
+        const sp = await db.prepare("SELECT id, name, email FROM supers").all();
+        return json({ managers: mg.results, assign: Object.fromEntries(as_.results.map(x => [x.company_id, x.manager_id])), supers: sp.results.map(x => ({ ...x, code: st2["code_" + -x.id] })) });
+      }
+      const put = (k, v) => db.prepare("INSERT OR REPLACE INTO settings (k, v) VALUES (?,?)").bind(k, String(v).slice(0, 300)).run();
+      const email = String(b.email || "").trim().toLowerCase(), name = String(b.name || "").trim().slice(0, 60);
+      if (b.action === "addSuper" || b.action === "addManager") {
+        if (!name || !/^\S+@\S+\.\S+$/.test(email)) return fail("Enter a name and a valid email");
+        if (b.action === "addManager") await db.prepare("INSERT INTO managers (name, email, photo) VALUES (?,?,?)").bind(name, email, /^data:image\/jpeg;base64,[A-Za-z0-9+\/=]{1,60000}$/.test(b.photo || "") ? b.photo : "").run();
+        else {
+          if (String(b.password || "").length < 8) return fail("Password must be at least 8 characters");
+          if (await db.prepare("SELECT 1 x FROM supers WHERE email = ?1 UNION SELECT 1 FROM users WHERE email = ?1").bind(email).first()) return fail("This email is already used");
+          const salt = crypto.randomUUID();
+          await db.prepare("INSERT INTO supers (name, email, password_hash, password_salt) VALUES (?,?,?,?)").bind(name, email, await hashPass(b.password, salt), salt).run();
+        }
+      } else if (b.action === "delSuper") {
+        if (me.id === -Number(b.id)) return fail("You cannot delete yourself");
+        await db.prepare("DELETE FROM supers WHERE id = ?").bind(Number(b.id)).run();
+      } else if (b.action === "delManager") await db.batch([db.prepare("DELETE FROM managers WHERE id = ?").bind(Number(b.id)), db.prepare("DELETE FROM manager_of WHERE manager_id = ?").bind(Number(b.id))]);
+      else if (b.action === "assign") await db.prepare("INSERT OR REPLACE INTO manager_of (company_id, manager_id) VALUES (?,?)").bind(Number(b.company), Number(b.manager)).run();
+      else if (b.action === "social") { for (const k of ["facebook", "skype", "instagram", "telegram", "whatsapp"]) await put("social_" + k, /^(https:\/\/|skype:)/.test(b[k] || "") ? b[k] : ""); }
+      else if (b.action === "mycode") await put("code_" + me.id, String(b.value || "").replace(/[^0-9A-Za-z-]/g, "").slice(0, 20));
+      else if (b.action === "news") {
+        const list = (await db.prepare("SELECT u.email FROM users u JOIN companies c ON c.id = u.company_id WHERE u.role = 'admin' AND u.active = 1 AND c.status = 'active'").all()).results.map(x => x.email);
+        if (!env.RESEND_API_KEY || !env.MAIL_FROM) return json({ emails: list });
+        for (let i = 0; i < list.length; i += 100) {
+          const r = await fetch("https://api.resend.com/emails/batch", { method: "POST", headers: { Authorization: "Bearer " + env.RESEND_API_KEY, "Content-Type": "application/json" }, body: JSON.stringify(list.slice(i, i + 100).map(to => ({ from: env.MAIL_FROM, to: [to], subject: String(b.subject || ""), text: String(b.message || "") + "\n\nReply \"unsubscribe\" to stop these emails." }))) });
+          if (!r.ok) return fail("Email service error after " + i + " emails");
+        }
+        await log(db, "Newsletter sent: " + String(b.subject || "").slice(0, 80));
+        return json({ sent: list.length });
+      }
+      await log(db, "Team: " + b.action);
+      return json({ ok: true });
     }
     if (path === "newagent" && req.method === "POST") {
       if (!await db.prepare("SELECT 1 x FROM companies WHERE id = ?").bind(Number(b.company)).first()) return fail("Choose a company");
@@ -295,7 +345,7 @@ export async function platform(req, env, url) {
     const dnc = await db.prepare("SELECT d.company_id, d.phone, d.created_at, c.name company FROM dnc d LEFT JOIN companies c ON c.id = d.company_id LIMIT 500").all();
     const dep = await db.prepare("SELECT COALESCE(SUM(amount_micros),0) n FROM transactions WHERE amount_micros > 0").first();
     const report = await db.prepare("SELECT c.name, (SELECT COUNT(*) FROM crm_leads WHERE company_id = c.id) leads, (SELECT SUM(status = 'Appointment') FROM crm_leads WHERE company_id = c.id) appts, (SELECT SUM(status = 'Sold') FROM crm_leads WHERE company_id = c.id) sold, (SELECT COUNT(*) FROM numbers WHERE company_id = c.id) numbers, (SELECT COALESCE(SUM(amount_micros),0) FROM transactions WHERE company_id = c.id AND amount_micros > 0) added, (SELECT COALESCE(SUM(amount_micros),0) FROM transactions WHERE company_id = c.id AND amount_micros < 0) spent FROM companies c").all();
-    return json({ report: report.results, leads: leads.results, dnc: dnc.results, deposits: dep.n, role: "super", photo: pic && pic.photo, companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
+    return json({ report: report.results, leads: leads.results, dnc: dnc.results, deposits: dep.n, role: "super", name: me.name, code: st["code_" + me.id] || 1500 - me.id, social: social(st), photo: pic && pic.photo, companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
   }
 
   if (path === "leads") {
@@ -344,7 +394,9 @@ export async function platform(req, env, url) {
   }
   const agents = me.role === "admin" ? (await db.prepare("SELECT id, name, email, active, created_at FROM users WHERE company_id = ? AND role = 'agent'").bind(me.company_id).all()).results : [];
   const tx = me.role === "admin" ? (await db.prepare("SELECT amount_micros, created_at FROM transactions WHERE company_id = ? ORDER BY id DESC LIMIT 100").bind(me.company_id).all()).results : [];
-  return json({ photo: pic && pic.photo, notice: st.notice || "", tx, role: me.role, company: me.company, status: me.status, balance: me.balance_micros / 1e6, rate: me.rate_micros_per_min / 1e6, agents });
+  const code = await db.prepare("SELECT code FROM affiliates WHERE company_id = ?").bind(me.company_id).first();
+  const manager = await db.prepare("SELECT m.name, m.email, m.photo FROM manager_of o JOIN managers m ON m.id = o.manager_id WHERE o.company_id = ?").bind(me.company_id).first();
+  return json({ code: (code && code.code) || 2000 + me.company_id, manager, social: social(st), photo: pic && pic.photo, notice: st.notice || "", tx, role: me.role, company: me.company, status: me.status, balance: me.balance_micros / 1e6, rate: me.rate_micros_per_min / 1e6, agents });
 }
 
 const PAGE = String.raw`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dialer Panel</title><style>
@@ -397,6 +449,12 @@ header{display:flex;gap:8px;align-items:center;position:relative;margin-bottom:1
 .shell table{font-size:13px}.shell th{color:#94a3b8;font-weight:500}.shell td button{padding:4px 8px;font-size:12px}.period select{padding:6px}
 .mini nav{width:58px}.mini nav .me,.mini nav h2 i{display:none}.mini nav h2 img{width:34px;height:34px}
 @media(max-width:700px){.shell nav,.mini nav{width:100%}.me{display:none}.shell header{flex-wrap:wrap}}
+.flag{width:20px;vertical-align:middle}.cp{position:relative}.shell .cpb{width:100%;text-align:left;background:#fff;color:#111;border:1px solid #d1d5db;margin:5px 0}.cpl{position:absolute;z-index:30;left:0;right:0;max-height:220px;overflow:auto;background:#fff;border:1px solid #ddd;border-radius:8px}.cpl a{display:block;padding:7px 10px;color:#111;text-decoration:none}.cpl a:hover{background:#eef2ff}
+.ct{display:flex;gap:6px}.ct select{width:130px}#md{position:fixed;inset:0;z-index:50;background:#0f172a88;display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:30px 12px;min-height:0}#md .card{width:620px;max-width:100%;align-content:start}#md h3{display:flex;justify-content:space-between}#md .x{background:none;color:#64748b}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}.shell input.find,.shell main>input[oninput^="find"]{display:block;width:240px;margin-left:auto;border-radius:20px}
+.shell .card.pro{max-width:560px;margin:0 auto;text-align:center}.menu{min-width:190px}.menu a{display:block;padding:8px 6px;text-decoration:none;color:#334155!important;border-radius:6px}.menu a:hover{background:#f1f5f9}.shell .drop{border-radius:16px}.shell .avatar{width:40px;height:40px;border-radius:50%}
+.shell nav{width:230px}.shell nav h2{margin:28px 0 24px;font-size:19px}.shell nav h2 img{width:104px;height:104px}.me{display:flex;flex-direction:column;align-items:center;gap:5px;font-size:14px}.me img{width:96px;height:96px;border-radius:50%}.soc{display:flex;gap:8px;margin-top:6px}.soc a{width:34px;height:34px;border-radius:50%;background:#ec4899;color:#fff!important;display:flex;align-items:center;justify-content:center;text-decoration:none;font-weight:700}
+.mini nav{width:58px}.mini nav h2 img{width:34px;height:34px}.mini .me{display:none}
 </style></head><body><div id="app"></div><script>
 var app=document.getElementById("app"),T=sessionStorage.getItem("t")||localStorage.getItem("t"),D,tab="Dashboard";
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return "&#"+c.charCodeAt(0)+";"})}
@@ -423,7 +481,7 @@ function forgot(){alert("Please contact your administrator to reset your passwor
 async function signup(){if(await api("signup",{company:val("sc"),email:val("se"),password:val("sp"),terms:document.getElementById("tm").checked,marketing:document.getElementById("mk").checked,captcha:CFG.cap})){alert("Account created. Waiting for approval.");auth()}}
 async function load(){D=await api("me");if(!D)return;L=[];if(D.role!=="super"&&D.status==="active"){var r=await api("leads");if(r)L=r.leads}draw()}
 function go(t){tab=t;draw()}
-function draw(){var S=D.role==="super",tabs=S?["Dashboard","Admins","Numbers","Reports","Transactions","Activity","Settings","Profile"]:D.role==="admin"?["Dashboard","Leads","Agents","Numbers","Transactions","Profile"]:["Dashboard","Leads","Profile"],h="<h1>"+tab+"</h1>";
+function draw(){var S=D.role==="super",tabs=S?["Dashboard","Admins","Managers","Super Admins","Newsletter","Reports","Transactions","Activity","Settings","Profile"]:D.role==="admin"?["Dashboard","Leads","Agents","Transactions","Profile"]:["Dashboard","Leads","Profile"],h="<h1>"+tab+"</h1>";
 if(tab==="Dashboard")h+=dash(S);
 if(tab==="Leads"){if(D.role==="admin")h+=card('<h3>Import leads</h3><p>One per line: name,phone. Max 400.</p><input type="file" accept=".csv,.txt" onchange="readFile(this)"><textarea id="lt" rows="5" placeholder="John Smith,+15551234567"></textarea><select id="la"><option value="">Unassigned</option>'+D.agents.map(function(a){return '<option value="'+Number(a.id)+'">'+esc(a.name||a.email)+'</option>'}).join("")+'</select>'+btn("Import","imp()"));
 h+=table(["Name","Phone","Status","Notes","Actions"],L.map(function(l){var i=Number(l.id);return [esc(l.name),esc(l.phone),'<select id="s'+i+'">'+["New","No Answer","Callback","Interested","Appointment","Sold","Not Interested","Do Not Call"].map(function(x){return '<option'+(x===l.status?" selected":"")+'>'+x+'</option>'}).join("")+'</select>','<input id="n'+i+'" value="'+esc(l.notes)+'">',btn("Save","save("+i+")")+(D.role==="admin"?btn("Delete","rm("+i+")","red"):"")]}))}
@@ -568,9 +626,9 @@ function sum(k){return REP.rows.reduce(function(a,r){return a+Number(r[k]||0)},0
 function go3(id){VIEW=id;tab="Admins";draw()}
 function editAff(id){var v=prompt("Affiliate ID");if(v)api("affiliate",{id:id,value:v}).then(function(r){if(r)load()})}
 function delAdmin(id){if(confirm("Delete permanently? Use Deactivate to keep the account. Payment records are kept."))co(id,{action:"delete"})}
-function actions(r){var i=Number(r.id),u=Number(r.uid);return (r.status==="active"?btn("Deactivate","co("+i+",{status:'suspended'})","gray"):btn("Activate","co("+i+",{status:'active'})"))+(u?btn("Log in","as("+u+")")+btn("Edit info","openProfile("+u+")","gray")+btn("Email","editMail("+u+")","gray"):"")+btn("Password","pw('company',"+i+")","gray")+btn("Company name","rename("+i+")","gray")+btn("Affiliate ID","editAff("+i+")","gray")+btn("Add / deduct","ask("+i+",'amount','Amount in USD (use - to deduct)')")+btn("Set rate","ask("+i+",'rate','Rate per minute in USD')","gray")+btn("Delete","delAdmin("+i+")","red")}
+function actions(r){var i=Number(r.id),u=Number(r.uid);return (r.status==="active"?btn("Deactivate","co("+i+",{status:'suspended'})","gray"):btn("Activate","co("+i+",{status:'active'})"))+(u?btn("Log in","as("+u+")")+btn("Edit info","openProfile("+u+")","gray")+btn("Email","editMail("+u+")","gray"):"")+btn("Password","pw('company',"+i+")","gray")+btn("Company name","rename("+i+")","gray")+btn("Account ID","editAff("+i+")","gray")+btn("Add / deduct","ask("+i+",'amount','Amount in USD (use - to deduct)')")+btn("Set rate","ask("+i+",'rate','Rate per minute in USD')","gray")+btn("Delete","delAdmin("+i+")","red")}
 function detail(r){var bal=0,rows=REP.tx.filter(function(t){return t.company_id===r.id}).map(function(t){bal+=t.amount_micros;return {created_at:t.created_at,c:[esc(local(t.created_at)),esc(t.id),esc(t.type),money(t.amount_micros),money(bal)]}}),s=span();
-var info=[["Account ID",acc(r.id)],["Affiliate ID",aff(r)],["Company",r.name],["Name",(r.first||"")+" "+(r.last||"")],["Email",r.email],["Phone",r.phone],["Country",r.country],["Address",r.address],["Skype",r.skype],["Telegram",r.telegram],["WhatsApp",r.whatsapp],["Status",stState(r.status)],["Joined",local(r.created_at)],["Rate / min","$"+r.rate_micros_per_min/1e6]];
+var info=[["Account ID",acc(r.id)],["Company",r.name],["Name",(r.first||"")+" "+(r.last||"")],["Email",r.email],["Phone",r.phone],["Country",r.country],["Address",r.address],["Skype",r.skype],["Telegram",r.telegram],["WhatsApp",r.whatsapp],["Status",stState(r.status)],["Joined",local(r.created_at)],["Rate / min","$"+r.rate_micros_per_min/1e6]];
 var nums=[["Balance now",money(r.balance_micros)],["Money added",money(r.added)],["Deducted",money(-r.deducted)],["Spent on numbers",money(-r.numspend)],["Numbers owned",r.numbers],["Agents",r.agents],["Active agents",r.active_agents],["Leads",r.leads],["Appointments",r.appts||0],["Sold",r.sold||0]];
 return btn("← All admins","go3(0)","gray")+card("<h3>"+esc(r.name)+"</h3>"+actions(r))+'<div class="grid">'+nums.map(function(x){return stat(x[1],x[0])}).join("")+'</div>'+table(["Detail","Value"],info.map(function(x){return [x[0],esc(x[1])]}))+"<h3>Ledger</h3>"+table(["Date","Ref","Type","Amount","Balance after"],within(rows,"created_at",s[0],s[1]).map(function(x){return x.c}))}
 function adminsView(){if(!REP)return card("Loading...");var r=REP.rows.find(function(x){return x.id===VIEW});if(r)return detail(r);
@@ -591,6 +649,58 @@ function chart3(a,b,keys){var m=MODE;MODE="f";var h=chart([a,b],keys);MODE=m;ret
 var draw3=draw;
 draw=function(){draw3();if(D.role!=="super")return;var m=document.querySelector("main");if(m&&tab==="Admins")m.insertAdjacentHTML("beforeend",(VIEW?dates():"")+adminsView());if(["Dashboard","Admins","Reports"].indexOf(tab)>=0)getRep()};
 SVG.Admins=SVG.Users;
+var DIAL={},T4=null;
+"AF93 AL355 DZ213 AD376 AO244 AG1 AR54 AM374 AU61 AT43 AZ994 BS1 BH973 BD880 BB1 BY375 BE32 BZ501 BJ229 BT975 BO591 BA387 BW267 BR55 BN673 BG359 BF226 BI257 CV238 KH855 CM237 CA1 CF236 TD235 CL56 CN86 CO57 KM269 CG242 CD243 CR506 CI225 HR385 CU53 CY357 CZ420 DK45 DJ253 DM1 DO1 EC593 EG20 SV503 GQ240 ER291 EE372 SZ268 ET251 FJ679 FI358 FR33 GA241 GM220 GE995 DE49 GH233 GR30 GD1 GT502 GN224 GW245 GY592 HT509 HN504 HK852 HU36 IS354 IN91 ID62 IR98 IQ964 IE353 IL972 IT39 JM1 JP81 JO962 KZ7 KE254 KI686 KW965 KG996 LA856 LV371 LB961 LS266 LR231 LY218 LI423 LT370 LU352 MO853 MG261 MW265 MY60 MV960 ML223 MT356 MH692 MR222 MU230 MX52 FM691 MD373 MC377 MN976 ME382 MA212 MZ258 MM95 NA264 NR674 NP977 NL31 NZ64 NI505 NE227 NG234 KP850 MK389 NO47 OM968 PK92 PW680 PS970 PA507 PG675 PY595 PE51 PH63 PL48 PT351 PR1 QA974 RO40 RU7 RW250 KN1 LC1 VC1 WS685 SM378 ST239 SA966 SN221 RS381 SC248 SL232 SG65 SK421 SI386 SB677 SO252 ZA27 KR82 SS211 ES34 LK94 SD249 SR597 SE46 CH41 SY963 TW886 TJ992 TZ255 TH66 TL670 TG228 TO676 TT1 TN216 TR90 TM993 TV688 UG256 UA380 AE971 GB44 US1 UY598 UZ998 VU678 VA39 VE58 VN84 YE967 ZM260 ZW263".split(" ").forEach(function(x){DIAL[x.slice(0,2)]=x.slice(2)});
+var RN=new Intl.DisplayNames(["en"],{type:"region"});
+function flag(c){return '<img class="flag" loading="lazy" src="https://flagcdn.com/w20/'+c.toLowerCase()+'.png" alt=""> '}
+function countries(id,v){var list=Object.keys(DIAL).sort(function(a,b){return RN.of(a).localeCompare(RN.of(b))}),sel=list.find(function(c){return RN.of(c)===v});
+return '<div class="cp"><input type="hidden" id="'+id+'" value="'+esc(v)+'"><button type="button" class="cpb" onclick="var l=this.nextSibling;l.hidden=!l.hidden">'+(sel?flag(sel)+esc(v):"Select country")+' ▾</button><div class="cpl" hidden><input placeholder="Search country" oninput="cfind(this)">'+list.map(function(c){return '<a href="#" data-c="'+c+'" onclick="cpick(this,\''+id+'\');return false">'+flag(c)+esc(RN.of(c))+' <small>+'+DIAL[c]+'</small></a>'}).join("")+'</div></div>'}
+function cfind(i){var q=i.value.toLowerCase();i.parentNode.querySelectorAll("a").forEach(function(a){a.hidden=a.textContent.toLowerCase().indexOf(q)<0})}
+function cpick(a,id){var c=a.dataset.c,h=document.getElementById(id);h.value=RN.of(c);h.nextSibling.innerHTML=flag(c)+esc(RN.of(c))+" ▾";a.parentNode.hidden=true;var p=document.getElementById(id.replace("country","phone"));if(p)p.value="+"+DIAL[c]+" "+p.value.replace(/^\+\d+\s*/,"")}
+function fields(p,d){d=d||{};var t=["whatsapp","skype","telegram"].find(function(k){return d[k]})||"whatsapp";var f=function(k,l){return '<input id="'+p+k+'" placeholder="'+l+'" value="'+esc(d[k])+'">'};
+return f("first","First name")+f("last","Last name")+countries(p+"country",d.country)+f("phone","Phone")+f("address","Address")+'<div class="ct"><select id="'+p+'ctype">'+[["whatsapp","WhatsApp"],["skype","Skype"],["telegram","Telegram"]].map(function(o){return '<option value="'+o[0]+'"'+(o[0]===t?" selected":"")+'>'+o[1]+'</option>'}).join("")+'</select><input id="'+p+'cval" placeholder="Contact ID / number" value="'+esc(d[t])+'"></div>'}
+function read(p,o){["first","last","phone","country","address"].forEach(function(k){o[k]=val(p+k)});o[val(p+"ctype")]=val(p+"cval");return o}
+function modal(title,body){closeM();var d=document.createElement("div");d.id="md";d.className="shell";d.innerHTML='<div class="card form"><h3>'+title+'<button class="x" onclick="closeM()">✕</button></h3>'+body+'</div>';document.body.appendChild(d);d.querySelectorAll("input").forEach(function(i){i.autocomplete=i.type==="password"?"new-password":"off"})}
+function closeM(){var d=document.getElementById("md");if(d)d.remove()}
+var send4=send;create=async function(){if(await api("company",read("n",{action:"create",company:val("nc"),email:val("ne"),password:val("np")}))){closeM();load()}};
+function newAdmin(){modal("Create admin account",fields("n")+inp("nc","Company name")+inp("ne","Email")+inp("np","Password (8+)","password")+btn("Create account","create()"))}
+function acc(i){var r=REP&&REP.rows.find(function(x){return x.id===i});return "#"+((r&&r.affiliate)||2000+i)}
+function editAff(id){var v=prompt("New account ID number");if(v)api("affiliate",{id:id,value:v}).then(function(r){if(r)load()})}
+function adminsView(){if(!REP)return card("Loading...");var r=REP.rows.find(function(x){return x.id===VIEW});if(r)return detail(r);
+return '<div class="bar">'+btn("+ Create account","newAdmin()")+'<input class="find" placeholder="Search..." oninput="find(this.value)"></div>'+table(["Account ID","Admin","Manager","Status","Balance","Agents",""],REP.rows.map(function(r){var i=Number(r.id),m=T4?T4.assign[i]:0;return [acc(i),"<b>"+esc(r.name)+"</b><br><small>"+esc(r.email)+" "+esc(r.phone)+"</small>",T4?'<select onchange="team({action:\'assign\',company:'+i+',manager:this.value})"><option value="0">None</option>'+T4.managers.map(function(x){return '<option value="'+Number(x.id)+'"'+(x.id===m?" selected":"")+'>'+esc(x.name)+'</option>'}).join("")+'</select>':"",stState(r.status),money(r.balance_micros),r.agents,btn("Open","go3("+i+")")+(r.uid?btn("Log in","as("+Number(r.uid)+")","gray"):"")]}))}
+COLS=["Account ID","Company","Email","Status","Balance now","Added","Deducted","Agents","Leads","Appointments","Sold"];
+function line(r){var m=function(v){return (Number(v||0)/1e6).toFixed(2)};return [acc(r.id),r.name,r.email,stState(r.status),m(r.balance_micros),m(r.added),m(-r.deducted),r.agents,r.leads,r.appts||0,r.sold||0]}
+function reportRows(){var all=REP.rows.map(line),t=["TOTAL","","",""];for(var i=4;i<COLS.length;i++){var v=all.reduce(function(a,r){return a+Number(r[i])},0);t.push(i<7?v.toFixed(2):v)}all.push(t);REP.gone.forEach(function(g){all.push(["Deleted #"+g.company_id,"","","Deleted","",(g.added/1e6).toFixed(2),(-g.deducted/1e6).toFixed(2),"","","",""])});return all}
+function reportsView(){return dates()+(REP?btn("Download CSV","repCsv()")+table(COLS,reportRows().map(function(r){return r.map(esc)}))+"<small>Money is in USD. Added and Deducted follow the dates; other columns show today's values.</small>":card("Loading..."))}
+async function getT(){var r=await api("team");if(r){T4=r;draw()}}
+async function team(b){if(await api("team",b)){closeM();T4=null;load()}}
+function small(f,cb){var i=new Image();i.onload=function(){var c=document.createElement("canvas");c.width=c.height=128;var m=Math.min(i.width,i.height);c.getContext("2d").drawImage(i,(i.width-m)/2,(i.height-m)/2,m,m,0,0,128,128);cb(c.toDataURL("image/jpeg",.8))};i.src=URL.createObjectURL(f)}
+var MPIC="";
+function newPerson(a){MPIC="";modal(a==="addSuper"?"Create super admin":"Add manager",inp("tn","Name")+inp("te","Email")+(a==="addSuper"?inp("tp","Password (8+)","password"):'<input type="file" accept="image/*" onchange="small(this.files[0],function(u){MPIC=u})">')+btn("Create","team({action:'"+a+"',name:val('tn'),email:val('te'),password:document.getElementById('tp')?val('tp'):'',photo:MPIC})"))}
+function myCode(){var v=prompt("Your new ID number");if(v)team({action:"mycode",value:v})}
+function newsText(){return {action:"news",subject:val("ws"),message:val("wm")}}
+async function sendNews(){if(!confirm("Send this email to all active admins?"))return;var r=await api("team",newsText());if(!r)return;if(r.sent!=null)alert("Sent to "+r.sent+" admins");else location.href="mailto:?bcc="+r.emails.join(",")+"&subject="+encodeURIComponent(val("ws"))+"&body="+encodeURIComponent(val("wm"))}
+function page(){if(!T4)return card("Loading...");
+if(tab==="Managers")return '<div class="bar">'+btn("+ Add manager","newPerson('addManager')")+'</div>'+table(["Name","Email","Admins",""],T4.managers.map(function(x){return [esc(x.name),esc(x.email),Object.values(T4.assign).filter(function(v){return v===x.id}).length,btn("Delete","team({action:'delManager',id:"+Number(x.id)+"})","red")]}));
+if(tab==="Super Admins")return '<div class="bar">'+btn("+ Create super admin","newPerson('addSuper')")+'</div>'+table(["ID","Name","Email",""],T4.supers.map(function(x){return ["#"+esc(x.code||1500+x.id),esc(x.name),esc(x.email),btn("Delete","team({action:'delSuper',id:"+Number(x.id)+"})","red")]}));
+if(tab==="Newsletter")return card("<h3>Newsletter to admins</h3>"+inp("ws","Subject")+'<textarea id="wm" rows="8" placeholder="Write your message"></textarea>'+btn("Send","sendNews()"));
+return ""}
+var LINKS=["facebook","skype","instagram","telegram","whatsapp"];
+var tabsPrev="",draw4=draw;
+draw=function(){if(tab!==tabsPrev){tabsPrev=tab;RANGE="30"}draw4();var m=document.querySelector("main"),nav=document.querySelector("nav");if(!m)return;var S=D.role==="super";
+if(S&&["Admins","Managers","Super Admins"].indexOf(tab)>=0&&!T4)getT();
+if(S&&["Managers","Super Admins","Newsletter"].indexOf(tab)>=0){if(tab==="Newsletter"&&!T4)getT();m.insertAdjacentHTML("beforeend",page())}
+if(S&&tab==="Settings")m.insertAdjacentHTML("beforeend",card("<h3>Touch Us links</h3>"+LINKS.map(function(k){return '<input id="so_'+k+'" placeholder="'+k+' link (https://...)" value="'+esc((D.social||{})[k])+'">'}).join("")+btn("Save links","saveLinks()")));
+var pro=tab==="Profile"&&m.querySelector("#pimg");if(pro)pro.closest(".card").classList.add("form","pro");
+var h=m.querySelector("header"),av=h.querySelector(".avatar"),label=av.previousElementSibling;
+label.innerHTML="<b>"+esc(S?(D.name||"Super Admin"):D.company)+"</b> (#"+esc(D.code)+")";av.setAttribute("onclick","toggleBox('um')");
+var item=function(t,f){return '<a href="#" onclick="'+f+';return false">'+t+'</a>'};
+h.insertAdjacentHTML("beforeend",'<div id="um" class="drop menu" hidden>'+item("Profile","go('Profile')")+item("Billing","go('Transactions')")+(S?item("Settings","go('Settings')")+item("Change my ID","myCode()"):"")+(sessionStorage.getItem("st")?item("Back to Super Admin","back()"):"")+item("Log out","out()")+'</div>');
+nav.querySelectorAll("button:not([title]),.me").forEach(function(x){x.remove()});
+var g=D.manager,s=D.social||{};
+nav.insertAdjacentHTML("beforeend",(g?'<div class="me">'+(g.photo?'<img src="'+esc(g.photo)+'" alt="">':"")+'<b>'+esc(g.name)+'</b><small>Your Manager</small><a href="mailto:'+esc(g.email)+'">✉ '+esc(g.email)+'</a></div>':"")+'<div class="me"><b>Touch Us!</b><div class="soc">'+LINKS.filter(function(k){return s[k]}).map(function(k){return '<a target="_blank" rel="noopener" title="'+k+'" href="'+esc(s[k])+'">'+({facebook:"f",skype:"S",instagram:"◎",telegram:"✈",whatsapp:"✆"})[k]+'</a>'}).join("")+'</div></div>')};
+function saveLinks(){var b={action:"social"};LINKS.forEach(function(k){b[k]=val("so_"+k)});team(b)}
+SVG.Managers=SVG.Users;SVG["Super Admins"]=SVG.Profile;SVG.Newsletter="M3 6h18v12H3zM3 7l9 7 9-7";
 var H=location.hash.slice(1);if(H){history.replaceState(null,"","/app");var P=new URLSearchParams(H);if(P.get("t")){T=P.get("t");sessionStorage.setItem("t",T)}if(P.get("e"))alert(P.get("e"))}
 T?load():auth();
 </script></body></html>`;
