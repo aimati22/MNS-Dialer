@@ -162,6 +162,25 @@ export async function platform(req, env, url) {
       }
       return json({ ok: true });
     }
+    if (path === "newagent" && req.method === "POST") {
+      if (!await db.prepare("SELECT 1 x FROM companies WHERE id = ?").bind(Number(b.company)).first()) return fail("Choose a company");
+      const err = await addUser(db, Number(b.company), b, "agent");
+      if (err) return fail(err);
+      await log(db, "Admin: added agent " + b.email);
+      return json({ ok: true });
+    }
+    if (path === "xlead" && req.method === "POST") {
+      await db.prepare("DELETE FROM crm_leads WHERE id = ?").bind(Number(b.id)).run();
+      await log(db, "Admin: deleted lead " + Number(b.id));
+      return json({ ok: true });
+    }
+    if (path === "dnc" && req.method === "POST") {
+      const phone = String(b.phone || "").replace(/\D/g, ""), cid = Number(b.company);
+      if (phone.length < 7 || !cid) return fail("Choose a company and enter a valid phone");
+      await db.prepare(b.remove ? "DELETE FROM dnc WHERE company_id = ? AND phone = ?" : "INSERT OR IGNORE INTO dnc (company_id, phone) VALUES (?,?)").bind(cid, phone).run();
+      await log(db, "Admin: DNC " + (b.remove ? "removed " : "added ") + phone);
+      return json({ ok: true });
+    }
     if (path === "settings" && req.method === "POST") {
       const put = (k, v) => db.prepare("INSERT OR REPLACE INTO settings (k, v) VALUES (?,?)").bind(k, String(v).slice(0, 300));
       await db.batch([put("signups", b.signups === "off" ? "off" : "on"), put("default_rate", Number(b.rate) > 0 ? Number(b.rate) : 0), put("notice", b.notice || "")]);
@@ -204,7 +223,10 @@ export async function platform(req, env, url) {
     const users = await db.prepare("SELECT u.id, u.company_id, u.email, u.role, u.active, c.name FROM users u JOIN companies c ON c.id = u.company_id ORDER BY u.id DESC LIMIT 500").all();
     const logs = await db.prepare("SELECT text, created_at FROM logs ORDER BY id DESC LIMIT 100").all();
     const n = await db.prepare("SELECT COUNT(*) n FROM crm_leads").first();
-    return json({ role: "super", companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
+    const leads = await db.prepare("SELECT l.id, l.name, l.phone, l.status, c.name company FROM crm_leads l LEFT JOIN companies c ON c.id = l.company_id ORDER BY l.id DESC LIMIT 500").all();
+    const dnc = await db.prepare("SELECT d.company_id, d.phone, c.name company FROM dnc d LEFT JOIN companies c ON c.id = d.company_id LIMIT 500").all();
+    const dep = await db.prepare("SELECT COALESCE(SUM(amount_micros),0) n FROM transactions WHERE amount_micros > 0").first();
+    return json({ leads: leads.results, dnc: dnc.results, deposits: dep.n, role: "super", companies: r.results, tx: tx.results, users: users.results, logs: logs.results, leadCount: n.n, st });
   }
 
   if (path === "leads") {
@@ -272,8 +294,13 @@ table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px s
 .logo{width:96px;height:96px;border-radius:50%;border:2px solid #38bdf8;object-fit:cover}a{color:#7dd3fc}
 .sb{display:block;border:1px solid #38bdf866;border-radius:10px;padding:11px;margin:8px 0;text-decoration:none;color:#fff}.wide{width:100%;margin:8px 0;padding:12px}
 label{display:block;text-align:left;margin:8px 0;font-size:14px}label input{width:auto}
+.auth .box,.card,nav button{transition:.25s ease}
+.auth .box:hover,.card:hover{border-color:#fda4af;background:linear-gradient(155deg,rgba(244,63,94,.18),rgba(15,23,42,.65));box-shadow:inset 0 -4px 18px rgba(244,63,94,.68),0 14px 38px rgba(225,29,72,.36)}
+nav button:hover{background:rgba(244,63,94,.22);box-shadow:inset 0 -4px 14px rgba(244,63,94,.65)}
+.tabs,.row{display:flex;gap:8px;align-items:center;justify-content:space-between}.tabs button{flex:1;background:#0a0f1f}.tabs button.on{background:#4f46e5}
+.pw{position:relative}.pw span{position:absolute;right:12px;top:15px;cursor:pointer}.or{margin:16px 0 8px;font-size:12px;color:#94a3b8}.row .sb{flex:1}.row label{margin:4px 0}
 </style></head><body><div id="app"></div><script>
-var app=document.getElementById("app"),T=sessionStorage.getItem("t"),D,tab="Dashboard";
+var app=document.getElementById("app"),T=sessionStorage.getItem("t")||localStorage.getItem("t"),D,tab="Dashboard";
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return "&#"+c.charCodeAt(0)+";"})}
 function val(i){return document.getElementById(i).value}
 function inp(i,p,t){return '<input id="'+i+'" placeholder="'+p+'" type="'+(t||"text")+'">'}
@@ -283,19 +310,23 @@ function money(m){return "$"+(m/1e6).toFixed(2)}
 function stat(n,l){return card('<div class="big">'+n+'</div>'+l)}
 function table(head,rows){return card('<table><tr><th>'+head.join("</th><th>")+'</th></tr>'+rows.map(function(r){return '<tr><td>'+r.join("</td><td>")+'</td></tr>'}).join("")+'</table>')}
 async function api(p,b){var r=await fetch("/app/"+p,{method:b?"POST":"GET",headers:{"x-token":T||""},body:b?JSON.stringify(b):undefined});var d=await r.json();if(!r.ok){alert(d.error);if(r.status===401&&p!=="login")out()}return r.ok?d:null}
-function out(){sessionStorage.removeItem("st");T=null;tab="Dashboard";sessionStorage.removeItem("t");auth()}
+function out(){localStorage.removeItem("t");sessionStorage.removeItem("st");T=null;tab="Dashboard";sessionStorage.removeItem("t");auth()}
 var CFG={};
 var LOGO="https://i.postimg.cc/52LkdnSV/Hacker-(2).png";
 async function auth(s){CFG=await (await fetch("/app/config")).json();
-var social='<a class="sb" href="/app/oauth/google">Continue with Google</a><a class="sb" href="/app/oauth/github">Continue with GitHub</a><p>or</p>';
-var f=s?inp("sc","Company name")+inp("se","Email")+inp("sp","Password (8+)","password")+'<label><input type="checkbox" id="tm"> I agree to the <a href="/app/terms" target="_blank">Terms</a> and <a href="/app/privacy" target="_blank">Privacy Policy</a></label><label><input type="checkbox" id="mk"> Send me marketing emails</label><div id="cap"></div>'+btn("Sign up","signup()","wide")+'<p><a href="#" onclick="auth();return false">Back to login</a></p>':inp("le","Email")+inp("lp","Password","password")+btn("Log in","login()","wide")+(CFG.signups?'<p><a href="#" onclick="auth(1);return false">Create an account</a></p>':'');
-app.innerHTML='<div class="auth"><div class="box">'+(LOGO?'<img class="logo" src="'+LOGO+'" alt="">':'')+'<h2>'+(s?"Create account":"MNS Dialer Login")+'</h2>'+social+f+'</div></div>';
+var tabs='<div class="tabs"><button class="'+(s?"":"on")+'" onclick="auth()">Login</button><button class="'+(s?"on":"")+'" onclick="auth(1)">Sign Up</button></div>';
+var pass=function(i){return '<div class="pw">'+inp(i,"Password","password")+'<span onclick="eye(\''+i+'\')">👁</span></div>'};
+var f=s?inp("sc","Company name")+inp("se","Email address")+pass("sp")+'<label><input type="checkbox" id="tm"> I agree to the <a href="/app/terms" target="_blank">Terms</a> and <a href="/app/privacy" target="_blank">Privacy Policy</a></label><label><input type="checkbox" id="mk"> Send me marketing emails</label><div id="cap"></div>'+btn("Create account","signup()","wide"):inp("le","Email address")+pass("lp")+'<div class="row"><label><input type="checkbox" id="rm"> Remember me</label><a href="#" onclick="forgot();return false">Forgot password?</a></div>'+btn("Login to Portal","login()","wide");
+var social='<div class="or">OR CONTINUE WITH</div><div class="row"><a class="sb" href="/app/oauth/google">Google</a><a class="sb" href="/app/oauth/github">GitHub</a></div>';
+app.innerHTML='<div class="auth"><div class="box">'+(LOGO?'<img class="logo" src="'+LOGO+'" alt="">':'')+'<h2>MNS Dialer Login</h2>'+tabs+f+social+'</div></div>';
 if(s&&CFG.site){var render=function(){turnstile.render("#cap",{sitekey:CFG.site,callback:function(t){CFG.cap=t}})};if(window.turnstile)render();else{var j=document.createElement("script");j.src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";j.onload=render;document.head.appendChild(j)}}}
-async function login(){var d=await api("login",{email:val("le"),password:val("lp")});if(d){T=d.token;sessionStorage.setItem("t",T);load()}}
+async function login(){var d=await api("login",{email:val("le"),password:val("lp")});if(d){T=d.token;sessionStorage.setItem("t",T);try{if(document.getElementById("rm").checked)localStorage.setItem("t",T);else localStorage.removeItem("t")}catch(e){}load()}}
+function eye(i){var x=document.getElementById(i);x.type=x.type==="password"?"text":"password"}
+function forgot(){alert("Please contact your administrator to reset your password.")}
 async function signup(){if(await api("signup",{company:val("sc"),email:val("se"),password:val("sp"),terms:document.getElementById("tm").checked,marketing:document.getElementById("mk").checked,captcha:CFG.cap})){alert("Account created. Waiting for approval.");auth()}}
 async function load(){D=await api("me");if(!D)return;L=[];if(D.role!=="super"&&D.status==="active"){var r=await api("leads");if(r)L=r.leads}draw()}
 function go(t){tab=t;draw()}
-function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Users","Transactions","Activity","Settings"]:D.role==="admin"?["Dashboard","Leads","Agents","Transactions"]:["Dashboard","Leads"],h="<h1>"+tab+"</h1>";
+function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Users","All Leads","DNC","Transactions","Activity","Settings"]:D.role==="admin"?["Dashboard","Leads","Agents","Transactions"]:["Dashboard","Leads"],h="<h1>"+tab+"</h1>";
 if(tab==="Dashboard"){if(S){var c=D.companies;h+='<div class="grid">'+stat(c.length,"Companies")+stat(c.filter(function(x){return x.status==="pending"}).length,"Waiting approval")+stat(money(c.reduce(function(a,x){return a+x.balance_micros},0)),"Total balance")+stat(c.reduce(function(a,x){return a+x.agents},0),"Agents")+'</div>'}
 else h+='<div class="grid">'+stat("$"+D.balance.toFixed(2),"Balance")+stat("$"+D.rate,"Rate per minute")+stat(esc(D.status),esc(D.company))+stat(L.length,"Leads")+stat(count("Appointment"),"Appointments")+stat(count("Sold"),"Sold")+'</div>'}
 if(tab==="Leads"){if(D.role==="admin")h+=card('<h3>Import leads</h3><p>One per line: name,phone. Max 400.</p><input type="file" accept=".csv,.txt" onchange="readFile(this)"><textarea id="lt" rows="5" placeholder="John Smith,+15551234567"></textarea><select id="la"><option value="">Unassigned</option>'+D.agents.map(function(a){return '<option value="'+Number(a.id)+'">'+esc(a.name||a.email)+'</option>'}).join("")+'</select>'+btn("Import","imp()"));
@@ -305,9 +336,12 @@ h+=table(["Company","Status","Balance","Rate/min","Agents","Actions"],D.companie
 if(tab==="Agents"){h+=card("<h3>Add agent</h3>"+inp("an","Name")+inp("ae","Email")+inp("ap","Password (8+)","password")+btn("Add agent","addAgent()"));
 h+=table(["Name","Email","Status","Actions"],D.agents.map(function(a){var i=Number(a.id);return [esc(a.name),esc(a.email),a.active?"Active":"Disabled",btn(a.active?"Disable":"Enable","ag("+i+")","gray")+btn("Password","pw('agent',"+i+")","gray")+btn("Delete","ag("+i+",'delete')","red")]}))}
 if(tab==="Users")h+=table(["Email","Company","Role","Status","Actions"],D.users.map(function(u){var i=Number(u.id);return [esc(u.email),esc(u.name),esc(u.role),u.active?"Active":"Disabled",btn("Log in as","as("+i+")")+btn("Change email","editMail("+i+")","gray")+btn("Password","pw('user',"+i+")","gray")+btn(u.active?"Disable":"Enable","us("+i+",'toggle')","gray")+btn("Delete","us("+i+",'delete')","red")]}));
+if(tab==="Users")h=card("<h3>Add agent</h3>"+pick("xc")+inp("xn","Name")+inp("xe","Email")+inp("xp","Password (8+)","password")+btn("Add agent","newAgent()"))+h;
+if(tab==="All Leads")h+='<input placeholder="Search leads..." oninput="find(this.value)">'+table(["Company","Name","Phone","Status",""],D.leads.map(function(l){return [esc(l.company),esc(l.name),esc(l.phone),esc(l.status),btn("Delete","xl("+Number(l.id)+")","red")]}));
+if(tab==="DNC")h+=card("<h3>Block a number</h3>"+pick("dc")+inp("dp","Phone number")+btn("Add to DNC","dncAdd()"))+table(["Company","Phone",""],D.dnc.map(function(x){return [esc(x.company),esc(x.phone),btn("Remove","dncDel("+Number(x.company_id)+",'"+Number(x.phone)+"')","red")]}));
 if(tab==="Activity")h+=table(["Date (UTC)","Event"],D.logs.map(function(l){return [esc(l.created_at),esc(l.text)]}));
 if(tab==="Settings")h+=card('<h3>Platform settings</h3>New sign ups<select id="so"><option value="on">Open</option><option value="off"'+(D.st.signups==="off"?" selected":"")+'>Closed</option></select>Default rate per minute (USD)<input id="sr" type="number" value="'+esc(D.st.default_rate)+'">Notice shown to all companies<input id="sn" value="'+esc(D.st.notice)+'">'+btn("Save settings","saveSet()"));
-if(S&&tab==="Dashboard")h+='<div class="grid">'+stat(D.leadCount,"Total leads")+stat(D.users.length,"Users")+'</div>';
+if(S&&tab==="Dashboard")h+='<div class="grid">'+stat(D.leadCount,"Total leads")+stat(D.users.length,"Users")+stat(money(D.deposits),"Total added")+'</div>';
 if(!S&&D.notice)h=card(esc(D.notice))+h;
 if(S&&tab==="Companies")h='<input placeholder="Search companies..." oninput="find(this.value)">'+h+btn("Export CSV","csv()");
 if(tab==="Transactions")h+=table(S?["Date (UTC)","Company","Amount"]:["Date (UTC)","Amount"],D.tx.map(function(t){var r=[esc(t.created_at),money(t.amount_micros)];if(S)r.splice(1,0,esc(t.name||"Deleted"));return r}));
@@ -326,6 +360,12 @@ function back(){T=sessionStorage.getItem("st");sessionStorage.setItem("t",T);ses
 async function us(id,a){if((a!=="delete"||confirm("Delete this user?"))&&await api("user",{id:id,action:a}))load()}
 async function editMail(id){var v=prompt("New email");if(v&&await api("user",{id:id,action:"email",email:v}))load()}
 function rename(id){var v=prompt("New company name");if(v)co(id,{action:"rename",name:v})}
+function pick(i){return '<select id="'+i+'">'+D.companies.map(function(c){return '<option value="'+Number(c.id)+'">'+esc(c.name)+'</option>'}).join("")+'</select>'}
+async function send(p,b){if(await api(p,b))load()}
+function newAgent(){send("newagent",{company:val("xc"),name:val("xn"),email:val("xe"),password:val("xp")})}
+function xl(id){if(confirm("Delete this lead?"))send("xlead",{id:id})}
+function dncAdd(){send("dnc",{company:val("dc"),phone:val("dp")})}
+function dncDel(c,n){if(confirm("Remove from DNC?"))send("dnc",{company:c,phone:n,remove:1})}
 async function co(id,x){x.id=id;if(await api("company",x))load()}
 function ask(id,k,q){var v=prompt(q);if(v){var x={};x[k]=v;co(id,x)}}
 function del(id){if(confirm("Delete this company and all its users?"))co(id,{action:"delete"})}
