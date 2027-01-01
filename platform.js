@@ -30,9 +30,9 @@ async function setup(db) {
 
 async function addUser(db, companyId, b, role) {
   const email = String(b.email || "").trim().toLowerCase(), pass = String(b.password || "");
-  if (!/^\S+@\S+\.\S+$/.test(email)) return "সঠিক ইমেইল দিন";
-  if (pass.length < 8) return "পাসওয়ার্ড কমপক্ষে ৮ অক্ষর";
-  if (await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first()) return "এই ইমেইল আগেই আছে";
+  if (!/^\S+@\S+\.\S+$/.test(email)) return "Enter a valid email";
+  if (pass.length < 8) return "Password must be at least 8 characters";
+  if (await db.prepare("SELECT id FROM users WHERE email = ?").bind(email).first()) return "This email is already used";
   const salt = crypto.randomUUID();
   await db.prepare("INSERT INTO users (company_id, email, name, role, password_hash, password_salt) VALUES (?,?,?,?,?,?)")
     .bind(companyId, email, String(b.name || "").slice(0, 60), role, await hashPass(pass, salt), salt).run();
@@ -45,9 +45,17 @@ export async function platform(req, env, url) {
   const b = req.method === "POST" ? await req.json().catch(() => ({})) : {};
   await setup(db);
 
+  const newPass = async (where, args) => {
+    const pass = String(b.password || "");
+    if (pass.length < 8) return fail("Password must be at least 8 characters");
+    const salt = crypto.randomUUID();
+    await db.prepare("UPDATE users SET password_hash = ?, password_salt = ? WHERE " + where).bind(await hashPass(pass, salt), salt, ...args).run();
+    return json({ ok: true });
+  };
+
   if (path === "signup" && req.method === "POST") {
     const name = String(b.company || "").trim().slice(0, 80);
-    if (!name) return fail("কোম্পানির নাম দিন");
+    if (!name) return fail("Enter a company name");
     const c = await db.prepare("INSERT INTO companies (name) VALUES (?) RETURNING id").bind(name).first();
     const err = await addUser(db, c.id, b, "admin");
     if (err) { await db.prepare("DELETE FROM companies WHERE id = ?").bind(c.id).run(); return fail(err); }
@@ -55,18 +63,31 @@ export async function platform(req, env, url) {
   }
   if (path === "login" && req.method === "POST") {
     const email = String(b.email || "").trim().toLowerCase();
-    if (email === "admin") return b.password === env.SUPER_ADMIN_PASS ? json({ token: await token(0, env) }) : fail("ভুল পাসওয়ার্ড", 401);
+    if (email === "admin") return b.password === env.SUPER_ADMIN_PASS ? json({ token: await token(0, env) }) : fail("Wrong password", 401);
     const u = await db.prepare("SELECT * FROM users WHERE email = ? AND active = 1").bind(email).first();
-    if (!u || u.password_hash !== await hashPass(String(b.password || ""), u.password_salt)) return fail("ভুল ইমেইল বা পাসওয়ার্ড", 401);
+    if (!u || u.password_hash !== await hashPass(String(b.password || ""), u.password_salt)) return fail("Wrong email or password", 401);
     return json({ token: await token(u.id, env) });
   }
 
   const me = await who(req, env);
-  if (!me) return fail("আবার লগইন করুন", 401);
+  if (!me) return fail("Please log in again", 401);
 
   if (me.role === "super") {
     if (path === "company" && req.method === "POST") {
       const id = Number(b.id);
+      if (b.action === "create") {
+        const name = String(b.company || "").trim().slice(0, 80);
+        if (!name) return fail("Enter a company name");
+        const c = await db.prepare("INSERT INTO companies (name, status) VALUES (?, 'active') RETURNING id").bind(name).first();
+        const err = await addUser(db, c.id, b, "admin");
+        if (err) { await db.prepare("DELETE FROM companies WHERE id = ?").bind(c.id).run(); return fail(err); }
+        return json({ ok: true });
+      }
+      if (b.action === "delete") {
+        await db.batch([db.prepare("DELETE FROM users WHERE company_id = ?").bind(id), db.prepare("DELETE FROM companies WHERE id = ?").bind(id)]);
+        return json({ ok: true });
+      }
+      if (b.action === "password") return newPass("company_id = ? AND role = 'admin'", [id]);
       if (b.status === "active" || b.status === "suspended") await db.prepare("UPDATE companies SET status = ? WHERE id = ?").bind(b.status, id).run();
       if (Number(b.rate) > 0) await db.prepare("UPDATE companies SET rate_micros_per_min = ? WHERE id = ?").bind(Math.round(b.rate * 1e6), id).run();
       const amt = Math.round(Number(b.amount || 0) * 1e6);
@@ -77,48 +98,66 @@ export async function platform(req, env, url) {
       return json({ ok: true });
     }
     const r = await db.prepare("SELECT c.*, (SELECT email FROM users WHERE company_id = c.id AND role = 'admin' LIMIT 1) email, (SELECT COUNT(*) FROM users WHERE company_id = c.id AND role = 'agent') agents FROM companies c ORDER BY c.id DESC").all();
-    return json({ role: "super", companies: r.results });
+    const tx = await db.prepare("SELECT t.amount_micros, t.created_at, c.name FROM transactions t LEFT JOIN companies c ON c.id = t.company_id ORDER BY t.id DESC LIMIT 100").all();
+    return json({ role: "super", companies: r.results, tx: tx.results });
   }
 
   if (path === "agent" && req.method === "POST") {
-    if (me.role !== "admin" || me.status !== "active") return fail("অ্যাকাউন্ট এখনো চালু হয়নি", 403);
-    if (b.id) await db.prepare("UPDATE users SET active = 1 - active WHERE id = ? AND company_id = ? AND role = 'agent'").bind(Number(b.id), me.company_id).run();
+    if (me.role !== "admin" || me.status !== "active") return fail("Your account is not active", 403);
+    if (b.action === "password") return newPass("id = ? AND company_id = ? AND role = 'agent'", [Number(b.id), me.company_id]);
+    if (b.action === "delete") await db.prepare("DELETE FROM users WHERE id = ? AND company_id = ? AND role = 'agent'").bind(Number(b.id), me.company_id).run();
+    else if (b.id) await db.prepare("UPDATE users SET active = 1 - active WHERE id = ? AND company_id = ? AND role = 'agent'").bind(Number(b.id), me.company_id).run();
     else { const err = await addUser(db, me.company_id, b, "agent"); if (err) return fail(err); }
     return json({ ok: true });
   }
   const agents = me.role === "admin" ? (await db.prepare("SELECT id, name, email, active FROM users WHERE company_id = ? AND role = 'agent'").bind(me.company_id).all()).results : [];
-  return json({ role: me.role, company: me.company, status: me.status, balance: me.balance_micros / 1e6, rate: me.rate_micros_per_min / 1e6, agents });
+  const tx = me.role === "admin" ? (await db.prepare("SELECT amount_micros, created_at FROM transactions WHERE company_id = ? ORDER BY id DESC LIMIT 100").bind(me.company_id).all()).results : [];
+  return json({ tx, role: me.role, company: me.company, status: me.status, balance: me.balance_micros / 1e6, rate: me.rate_micros_per_min / 1e6, agents });
 }
 
-const PAGE = String.raw`<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dialer Panel</title><style>
-body{margin:0;font-family:system-ui,sans-serif;background:linear-gradient(135deg,#0b1220,#172554);min-height:100vh;color:#e5edff}
-main{max-width:900px;margin:auto;padding:20px}
-.card{background:#ffffff0f;border:1px solid #ffffff22;border-radius:16px;padding:18px;margin:14px 0;box-shadow:0 10px 30px #0005}
-input,button{font:inherit;border-radius:10px;padding:10px;border:1px solid #ffffff33;margin:4px;box-sizing:border-box}
-input{background:#0b1220;color:#fff}button{background:#2563eb;color:#fff;cursor:pointer}
-.big{font-size:28px;font-weight:700;color:#38bdf8}
-</style></head><body><main id="app"></main><script>
-var app=document.getElementById("app"),T=sessionStorage.getItem("t");
+const PAGE = String.raw`<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Dialer Panel</title><style>
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;background:#0a0f1f;color:#e6ecff}
+.auth{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:radial-gradient(circle at 20% 20%,#1d4ed855,transparent 50%),radial-gradient(circle at 80% 80%,#7c3aed44,transparent 50%)}
+.box{width:360px;max-width:100%}.shell{display:flex;min-height:100vh}
+nav{width:210px;background:#0f172a;padding:18px;border-right:1px solid #1e293b}nav button{display:block;width:100%;text-align:left;background:none}nav button.on{background:#2563eb}
+main{flex:1;padding:24px;min-width:0}.card{background:#111a30;border:1px solid #25304d;border-radius:16px;padding:20px;margin-bottom:16px;overflow-x:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:16px}.grid .card{margin:0}.big{font-size:28px;font-weight:700;color:#60a5fa}
+input{width:100%;font:inherit;background:#0a0f1f;color:#fff;border:1px solid #334155;border-radius:10px;padding:11px;margin:5px 0}
+button{font:inherit;background:linear-gradient(135deg,#2563eb,#4f46e5);color:#fff;border:0;border-radius:9px;padding:9px 14px;margin:3px;cursor:pointer}.red{background:#b91c1c}.gray{background:#334155}
+table{width:100%;border-collapse:collapse}td,th{padding:10px;border-bottom:1px solid #25304d;text-align:left}
+@media(max-width:700px){.shell{display:block}nav{width:100%}nav button{display:inline-block;width:auto}main{padding:12px}}
+</style></head><body><div id="app"></div><script>
+var app=document.getElementById("app"),T=sessionStorage.getItem("t"),D,tab="Dashboard";
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return "&#"+c.charCodeAt(0)+";"})}
 function val(i){return document.getElementById(i).value}
 function inp(i,p,t){return '<input id="'+i+'" placeholder="'+p+'" type="'+(t||"text")+'">'}
-function btn(t,f){return '<button onclick="'+f+'">'+t+'</button>'}
+function btn(t,f,c){return '<button class="'+(c||"")+'" onclick="'+f+'">'+t+'</button>'}
 function card(h){return '<div class="card">'+h+'</div>'}
-async function api(p,b){var r=await fetch("/app/"+p,{method:b?"POST":"GET",headers:{"x-token":T||""},body:b?JSON.stringify(b):undefined});var d=await r.json();if(!r.ok){alert(d.error);if(r.status===401)out()}return r.ok?d:null}
-function out(){T=null;sessionStorage.removeItem("t");auth()}
-function auth(){app.innerHTML=card("<h2>লগইন</h2>"+inp("le","ইমেইল")+inp("lp","পাসওয়ার্ড","password")+btn("লগইন","login()"))+card("<h2>নতুন কোম্পানি সাইন আপ</h2>"+inp("sc","কোম্পানির নাম")+inp("se","ইমেইল")+inp("sp","পাসওয়ার্ড (৮+)","password")+btn("সাইন আপ","signup()"))}
+function money(m){return "$"+(m/1e6).toFixed(2)}
+function stat(n,l){return card('<div class="big">'+n+'</div>'+l)}
+function table(head,rows){return card('<table><tr><th>'+head.join("</th><th>")+'</th></tr>'+rows.map(function(r){return '<tr><td>'+r.join("</td><td>")+'</td></tr>'}).join("")+'</table>')}
+async function api(p,b){var r=await fetch("/app/"+p,{method:b?"POST":"GET",headers:{"x-token":T||""},body:b?JSON.stringify(b):undefined});var d=await r.json();if(!r.ok){alert(d.error);if(r.status===401&&p!=="login")out()}return r.ok?d:null}
+function out(){T=null;tab="Dashboard";sessionStorage.removeItem("t");auth()}
+function auth(s){app.innerHTML='<div class="auth"><div class="box card">'+(s?"<h2>Create account</h2>"+inp("sc","Company name")+inp("se","Email")+inp("sp","Password (8+)","password")+btn("Sign up","signup()")+btn("Back to login","auth()","gray"):"<h2>Welcome back</h2>"+inp("le","Email")+inp("lp","Password","password")+btn("Log in","login()")+btn("Create account","auth(1)","gray"))+'</div></div>'}
 async function login(){var d=await api("login",{email:val("le"),password:val("lp")});if(d){T=d.token;sessionStorage.setItem("t",T);load()}}
-async function signup(){if(await api("signup",{company:val("sc"),email:val("se"),password:val("sp")})){alert("সাইন আপ হয়েছে। অনুমোদনের পর চালু হবে।");auth()}}
-async function load(){var d=await api("me");if(!d)return;var h=btn("লগআউট","out()")+btn("রিফ্রেশ","load()");
-if(d.role==="super"){h+="<h1>সুপার অ্যাডমিন</h1>"+card('<div class="big">'+d.companies.length+"</div>মোট কোম্পানি");
-d.companies.forEach(function(c){var i=Number(c.id);h+=card("<h3>"+esc(c.name)+" · "+esc(c.status)+"</h3>"+esc(c.email)+" · এজেন্ট "+c.agents+"<br>ব্যালেন্স $"+(c.balance_micros/1e6).toFixed(2)+" · রেট $"+(c.rate_micros_per_min/1e6)+"/মিনিট<br>"+btn("চালু","co("+i+",{status:'active'})")+btn("বন্ধ","co("+i+",{status:'suspended'})")+"<br>"+inp("r"+i,"প্রতি মিনিট রেট $","number")+btn("রেট সেভ","co("+i+",{rate:val('r"+i+"')})")+"<br>"+inp("a"+i,"ব্যালেন্স যোগ $","number")+btn("যোগ করুন","co("+i+",{amount:val('a"+i+"')})"))})}
-else{h+="<h1>"+esc(d.company)+"</h1>"+card('<div class="big">$'+d.balance.toFixed(2)+"</div>ব্যালেন্স · রেট $"+d.rate+"/মিনিট · অবস্থা: "+esc(d.status));
-if(d.role==="admin"){h+=card("<h3>নতুন এজেন্ট</h3>"+inp("an","নাম")+inp("ae","ইমেইল")+inp("ap","পাসওয়ার্ড (৮+)","password")+btn("যোগ করুন","addAgent()"));
-d.agents.forEach(function(a){h+=card(esc(a.name)+" · "+esc(a.email)+" "+btn(a.active?"বন্ধ করুন":"চালু করুন","toggle("+Number(a.id)+")"))})}
-else h+=card("ডায়ালার শীঘ্রই আসছে।")}
-app.innerHTML=h}
+async function signup(){if(await api("signup",{company:val("sc"),email:val("se"),password:val("sp")})){alert("Account created. Waiting for approval.");auth()}}
+async function load(){D=await api("me");if(D)draw()}
+function go(t){tab=t;draw()}
+function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Transactions"]:D.role==="admin"?["Dashboard","Agents","Transactions"]:["Dashboard"],h="<h1>"+tab+"</h1>";
+if(tab==="Dashboard"){if(S){var c=D.companies;h+='<div class="grid">'+stat(c.length,"Companies")+stat(c.filter(function(x){return x.status==="pending"}).length,"Waiting approval")+stat(money(c.reduce(function(a,x){return a+x.balance_micros},0)),"Total balance")+stat(c.reduce(function(a,x){return a+x.agents},0),"Agents")+'</div>'}
+else h+='<div class="grid">'+stat("$"+D.balance.toFixed(2),"Balance")+stat("$"+D.rate,"Rate per minute")+stat(esc(D.status),esc(D.company))+'</div>'}
+if(tab==="Companies"){h+=card("<h3>Add company</h3>"+inp("nc","Company name")+inp("ne","Admin email")+inp("np","Password (8+)","password")+btn("Create","create()"));
+h+=table(["Company","Status","Balance","Rate/min","Agents","Actions"],D.companies.map(function(c){var i=Number(c.id);return [esc(c.name)+"<br><small>"+esc(c.email)+"</small>",esc(c.status),money(c.balance_micros),"$"+c.rate_micros_per_min/1e6,c.agents,(c.status==="active"?btn("Suspend","co("+i+",{status:'suspended'})","gray"):btn("Approve","co("+i+",{status:'active'})"))+btn("Set rate","ask("+i+",'rate','Rate per minute in USD')")+btn("Add / deduct","ask("+i+",'amount','Amount in USD (use - to deduct)')")+btn("Password","pw('company',"+i+")","gray")+btn("Delete","del("+i+")","red")]}))}
+if(tab==="Agents"){h+=card("<h3>Add agent</h3>"+inp("an","Name")+inp("ae","Email")+inp("ap","Password (8+)","password")+btn("Add agent","addAgent()"));
+h+=table(["Name","Email","Status","Actions"],D.agents.map(function(a){var i=Number(a.id);return [esc(a.name),esc(a.email),a.active?"Active":"Disabled",btn(a.active?"Disable":"Enable","ag("+i+")","gray")+btn("Password","pw('agent',"+i+")","gray")+btn("Delete","ag("+i+",'delete')","red")]}))}
+if(tab==="Transactions")h+=table(S?["Date (UTC)","Company","Amount"]:["Date (UTC)","Amount"],D.tx.map(function(t){var r=[esc(t.created_at),money(t.amount_micros)];if(S)r.splice(1,0,esc(t.name||"Deleted"));return r}));
+app.innerHTML='<div class="shell"><nav><h2>Dialer</h2>'+tabs.map(function(t){return btn(t,"go('"+t+"')",t===tab?"on":"")}).join("")+btn("Refresh","load()")+btn("Log out","out()")+'</nav><main>'+h+'</main></div>'}
 async function co(id,x){x.id=id;if(await api("company",x))load()}
+function ask(id,k,q){var v=prompt(q);if(v){var x={};x[k]=v;co(id,x)}}
+function del(id){if(confirm("Delete this company and all its users?"))co(id,{action:"delete"})}
+async function pw(p,id){var v=prompt("New password (8+ characters)");if(v&&await api(p,{id:id,action:"password",password:v}))alert("Password changed")}
+async function create(){if(await api("company",{action:"create",company:val("nc"),email:val("ne"),password:val("np")}))load()}
 async function addAgent(){if(await api("agent",{name:val("an"),email:val("ae"),password:val("ap")}))load()}
-async function toggle(id){if(await api("agent",{id:id}))load()}
+async function ag(id,a){if((!a||confirm("Delete this agent?"))&&await api("agent",{id:id,action:a}))load()}
 T?load():auth();
 </script></body></html>`;
