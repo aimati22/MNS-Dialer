@@ -36,6 +36,8 @@ async function setup(db) {
     "CREATE TABLE IF NOT EXISTS profiles (user_id INTEGER PRIMARY KEY, first TEXT, last TEXT, phone TEXT, country TEXT, address TEXT, skype TEXT, telegram TEXT, whatsapp TEXT, photo TEXT)"
 ,
     "CREATE TABLE IF NOT EXISTS numbers (id INTEGER PRIMARY KEY AUTOINCREMENT, number TEXT NOT NULL UNIQUE, price_micros INTEGER NOT NULL DEFAULT 0, company_id INTEGER, pending INTEGER NOT NULL DEFAULT 0)"
+,
+    "CREATE TABLE IF NOT EXISTS affiliates (company_id INTEGER PRIMARY KEY, code TEXT)"
   ].map(q => db.prepare(q)));
 }
 
@@ -210,6 +212,23 @@ export async function platform(req, env, url) {
       }
       return json({ ok: true });
     }
+    if (path === "affiliate" && req.method === "POST") {
+      await db.prepare("INSERT OR REPLACE INTO affiliates (company_id, code) VALUES (?,?)").bind(Number(b.id), String(b.value || "").slice(0, 40)).run();
+      await log(db, "Admin: affiliate ID changed (company " + Number(b.id) + ")");
+      return json({ ok: true });
+    }
+    if (path === "report") {
+      const range = [url.searchParams.get("from") || "", url.searchParams.get("to") || "9999"];
+      const money = (cond) => "(SELECT COALESCE(SUM(amount_micros),0) FROM transactions WHERE company_id = c.id AND " + cond + " AND created_at BETWEEN ?1 AND ?2)";
+      const rows = await db.prepare("SELECT c.id, c.name, c.status, c.balance_micros, c.rate_micros_per_min, c.created_at, a.code affiliate, u.id uid, u.email, p.first, p.last, p.phone, p.country, p.address, p.skype, p.telegram, p.whatsapp, "
+        + "(SELECT COUNT(*) FROM users WHERE company_id = c.id AND role = 'agent') agents, (SELECT COUNT(*) FROM users WHERE company_id = c.id AND role = 'agent' AND active = 1) active_agents, "
+        + "(SELECT COUNT(*) FROM numbers WHERE company_id = c.id) numbers, (SELECT COUNT(*) FROM crm_leads WHERE company_id = c.id) leads, (SELECT SUM(status = 'Appointment') FROM crm_leads WHERE company_id = c.id) appts, (SELECT SUM(status = 'Sold') FROM crm_leads WHERE company_id = c.id) sold, "
+        + money("type = 'manual' AND amount_micros > 0") + " added, " + money("type = 'manual' AND amount_micros < 0") + " deducted, " + money("type = 'number'") + " numspend "
+        + "FROM companies c LEFT JOIN users u ON u.id = (SELECT MIN(id) FROM users WHERE company_id = c.id AND role = 'admin') LEFT JOIN profiles p ON p.user_id = u.id LEFT JOIN affiliates a ON a.company_id = c.id ORDER BY c.id DESC").bind(...range).all();
+      const gone = await db.prepare("SELECT company_id, SUM(CASE WHEN type = 'manual' AND amount_micros > 0 THEN amount_micros ELSE 0 END) added, SUM(CASE WHEN type = 'manual' AND amount_micros < 0 THEN amount_micros ELSE 0 END) deducted, SUM(CASE WHEN type = 'number' THEN amount_micros ELSE 0 END) numspend FROM transactions WHERE company_id NOT IN (SELECT id FROM companies) AND created_at BETWEEN ?1 AND ?2 GROUP BY company_id").bind(...range).all();
+      const ledger = await db.prepare("SELECT id, company_id, type, amount_micros, created_at FROM transactions ORDER BY id").all();
+      return json({ rows: rows.results, gone: gone.results, tx: ledger.results });
+    }
     if (path === "newagent" && req.method === "POST") {
       if (!await db.prepare("SELECT 1 x FROM companies WHERE id = ?").bind(Number(b.company)).first()) return fail("Choose a company");
       const err = await addUser(db, Number(b.company), b, "agent");
@@ -268,7 +287,7 @@ export async function platform(req, env, url) {
       return json({ ok: true });
     }
     const r = await db.prepare("SELECT c.*, (SELECT email FROM users WHERE company_id = c.id AND role = 'admin' LIMIT 1) email, (SELECT COUNT(*) FROM users WHERE company_id = c.id AND role = 'agent') agents FROM companies c ORDER BY c.id DESC").all();
-    const tx = await db.prepare("SELECT t.amount_micros, t.created_at, c.name FROM transactions t LEFT JOIN companies c ON c.id = t.company_id ORDER BY t.id DESC LIMIT 100").all();
+    const tx = await db.prepare("SELECT t.amount_micros, t.created_at, c.name FROM transactions t LEFT JOIN companies c ON c.id = t.company_id ORDER BY t.id DESC LIMIT 5000").all();
     const users = await db.prepare("SELECT u.id, u.company_id, u.email, u.role, u.active, u.created_at, c.name FROM users u JOIN companies c ON c.id = u.company_id ORDER BY u.id DESC LIMIT 500").all();
     const logs = await db.prepare("SELECT text, created_at FROM logs ORDER BY id DESC LIMIT 100").all();
     const n = await db.prepare("SELECT COUNT(*) n FROM crm_leads").first();
@@ -404,7 +423,7 @@ function forgot(){alert("Please contact your administrator to reset your passwor
 async function signup(){if(await api("signup",{company:val("sc"),email:val("se"),password:val("sp"),terms:document.getElementById("tm").checked,marketing:document.getElementById("mk").checked,captcha:CFG.cap})){alert("Account created. Waiting for approval.");auth()}}
 async function load(){D=await api("me");if(!D)return;L=[];if(D.role!=="super"&&D.status==="active"){var r=await api("leads");if(r)L=r.leads}draw()}
 function go(t){tab=t;draw()}
-function draw(){var S=D.role==="super",tabs=S?["Dashboard","Companies","Users","Numbers","Reports","All Leads","DNC","Transactions","Activity","Settings","Profile"]:D.role==="admin"?["Dashboard","Leads","Agents","Numbers","Transactions","Profile"]:["Dashboard","Leads","Profile"],h="<h1>"+tab+"</h1>";
+function draw(){var S=D.role==="super",tabs=S?["Dashboard","Admins","Numbers","Reports","Transactions","Activity","Settings","Profile"]:D.role==="admin"?["Dashboard","Leads","Agents","Numbers","Transactions","Profile"]:["Dashboard","Leads","Profile"],h="<h1>"+tab+"</h1>";
 if(tab==="Dashboard")h+=dash(S);
 if(tab==="Leads"){if(D.role==="admin")h+=card('<h3>Import leads</h3><p>One per line: name,phone. Max 400.</p><input type="file" accept=".csv,.txt" onchange="readFile(this)"><textarea id="lt" rows="5" placeholder="John Smith,+15551234567"></textarea><select id="la"><option value="">Unassigned</option>'+D.agents.map(function(a){return '<option value="'+Number(a.id)+'">'+esc(a.name||a.email)+'</option>'}).join("")+'</select>'+btn("Import","imp()"));
 h+=table(["Name","Phone","Status","Notes","Actions"],L.map(function(l){var i=Number(l.id);return [esc(l.name),esc(l.phone),'<select id="s'+i+'">'+["New","No Answer","Callback","Interested","Appointment","Sold","Not Interested","Do Not Call"].map(function(x){return '<option'+(x===l.status?" selected":"")+'>'+x+'</option>'}).join("")+'</select>','<input id="n'+i+'" value="'+esc(l.notes)+'">',btn("Save","save("+i+")")+(D.role==="admin"?btn("Delete","rm("+i+")","red"):"")]}))}
@@ -538,6 +557,40 @@ nav.querySelectorAll("button").forEach(function(b){if(b.textContent.trim()==="Re
 nav.insertAdjacentHTML("beforeend",'<div class="me"><div class="avatar">'+av+'</div><b>'+esc(who)+'</b><br><small>'+esc(D.role)+'</small></div>');
 m.querySelectorAll(".card").forEach(function(c){if(!c.querySelector("table,svg.ch")&&c.querySelectorAll("input,select").length>1)c.classList.add("form")});
 m.querySelectorAll("input").forEach(function(i){i.autocomplete=i.type==="password"?"new-password":"off"})};
+var REP=null,RKEY="",VIEW=0;
+var load3=load;load=async function(){RKEY="";REP=null;await load3()};
+function utc(d,t){return new Date(d+"T"+t).toISOString().slice(0,19).replace("T"," ")}
+async function getRep(){var s=span(),k=s.join();if(k===RKEY)return;RKEY=k;var r=await api("report?from="+encodeURIComponent(utc(s[0],"00:00:00"))+"&to="+encodeURIComponent(utc(s[1],"23:59:59")));if(r){REP=r;draw()}}
+function acc(i){return "MNS-"+String(i).padStart(5,"0")}
+function aff(r){return r.affiliate||"AFF-"+(1000+r.id)}
+function stState(v){return v==="active"?"Active":v==="pending"?"Pending":"Inactive"}
+function sum(k){return REP.rows.reduce(function(a,r){return a+Number(r[k]||0)},0)}
+function go3(id){VIEW=id;tab="Admins";draw()}
+function editAff(id){var v=prompt("Affiliate ID");if(v)api("affiliate",{id:id,value:v}).then(function(r){if(r)load()})}
+function delAdmin(id){if(confirm("Delete permanently? Use Deactivate to keep the account. Payment records are kept."))co(id,{action:"delete"})}
+function actions(r){var i=Number(r.id),u=Number(r.uid);return (r.status==="active"?btn("Deactivate","co("+i+",{status:'suspended'})","gray"):btn("Activate","co("+i+",{status:'active'})"))+(u?btn("Log in","as("+u+")")+btn("Edit info","openProfile("+u+")","gray")+btn("Email","editMail("+u+")","gray"):"")+btn("Password","pw('company',"+i+")","gray")+btn("Company name","rename("+i+")","gray")+btn("Affiliate ID","editAff("+i+")","gray")+btn("Add / deduct","ask("+i+",'amount','Amount in USD (use - to deduct)')")+btn("Set rate","ask("+i+",'rate','Rate per minute in USD')","gray")+btn("Delete","delAdmin("+i+")","red")}
+function detail(r){var bal=0,rows=REP.tx.filter(function(t){return t.company_id===r.id}).map(function(t){bal+=t.amount_micros;return {created_at:t.created_at,c:[esc(local(t.created_at)),esc(t.id),esc(t.type),money(t.amount_micros),money(bal)]}}),s=span();
+var info=[["Account ID",acc(r.id)],["Affiliate ID",aff(r)],["Company",r.name],["Name",(r.first||"")+" "+(r.last||"")],["Email",r.email],["Phone",r.phone],["Country",r.country],["Address",r.address],["Skype",r.skype],["Telegram",r.telegram],["WhatsApp",r.whatsapp],["Status",stState(r.status)],["Joined",local(r.created_at)],["Rate / min","$"+r.rate_micros_per_min/1e6]];
+var nums=[["Balance now",money(r.balance_micros)],["Money added",money(r.added)],["Deducted",money(-r.deducted)],["Spent on numbers",money(-r.numspend)],["Numbers owned",r.numbers],["Agents",r.agents],["Active agents",r.active_agents],["Leads",r.leads],["Appointments",r.appts||0],["Sold",r.sold||0]];
+return btn("← All admins","go3(0)","gray")+card("<h3>"+esc(r.name)+"</h3>"+actions(r))+'<div class="grid">'+nums.map(function(x){return stat(x[1],x[0])}).join("")+'</div>'+table(["Detail","Value"],info.map(function(x){return [x[0],esc(x[1])]}))+"<h3>Ledger</h3>"+table(["Date","Ref","Type","Amount","Balance after"],within(rows,"created_at",s[0],s[1]).map(function(x){return x.c}))}
+function adminsView(){if(!REP)return card("Loading...");var r=REP.rows.find(function(x){return x.id===VIEW});if(r)return detail(r);
+var c=function(v){return REP.rows.filter(function(x){return stState(x.status)===v}).length};
+return '<div class="grid">'+stat(REP.rows.length,"Total admins")+stat(c("Active"),"Active")+stat(c("Inactive"),"Inactive")+stat(c("Pending"),"Pending")+'</div>'+card("<h3>Create admin account</h3>"+fields("n")+inp("nc","Company name")+inp("ne","Email")+inp("np","Password (8+)","password")+btn("Create","create()"))+'<input placeholder="Search name, ID, email, phone..." oninput="find(this.value)">'+table(["Account / Affiliate ID","Admin","Status","Balance","Agents",""],REP.rows.map(function(r){return [acc(r.id)+"<br><small>"+esc(aff(r))+"</small>","<b>"+esc(r.name)+"</b><br><small>"+esc(r.email)+" "+esc(r.phone)+"</small>",stState(r.status),money(r.balance_micros),r.agents,btn("Open","go3("+Number(r.id)+")")+(r.uid?btn("Log in","as("+Number(r.uid)+")","gray"):"")]}))}
+var COLS=["Account ID","Affiliate ID","Company","Email","Status","Balance now","Added","Deducted","Numbers spend","Numbers","Agents","Leads","Appointments","Sold"];
+function line(r){var m=function(v){return (Number(v||0)/1e6).toFixed(2)};return [acc(r.id),aff(r),r.name,r.email,stState(r.status),m(r.balance_micros),m(r.added),m(-r.deducted),m(-r.numspend),r.numbers,r.agents,r.leads,r.appts||0,r.sold||0]}
+function reportRows(){var all=REP.rows.map(line),t=["TOTAL","","","",""];for(var i=5;i<COLS.length;i++){var v=all.reduce(function(a,r){return a+Number(r[i])},0);t.push(i<9?v.toFixed(2):v)}all.push(t);REP.gone.forEach(function(g){var m=function(v){return (v/1e6).toFixed(2)};all.push(["Deleted #"+g.company_id,"","","","Deleted","",m(g.added),m(-g.deducted),m(-g.numspend),"","","","",""])});return all}
+function reportsView(){return dates()+(REP?btn("Download CSV","repCsv()")+table(COLS.map(function(c,i){return i>4&&i<9?c+" ($)":c}),reportRows().map(function(r){return r.map(esc)}))+"<small>Balance, numbers, agents and leads show today's values. Money columns follow the selected dates.</small>":card("Loading..."))}
+function repCsv(){var t=[COLS].concat(reportRows()).map(function(r){return r.map(function(v){return '"'+String(v==null?"":v).replace(/^[=+@]/,"'$&").replace(/"/g,'""')+'"'}).join(",")}).join("\n"),a=document.createElement("a");a.href=URL.createObjectURL(new Blob([t]));a.download="admin-report.csv";a.click()}
+var dash3=dash;
+dash=function(S){if(!S)return dash3(S);if(!REP)return card(dates()+"Loading...");var s=span(),keys=[],d=new Date(s[0]+"T12:00");if(s[0]<"2025-01-01")d=new Date(ago(89)+"T12:00");while(day(d)<=s[1]&&keys.length<400){keys.push(day(d));d.setDate(d.getDate()+1)}
+var ser=function(n,c,sign){return {n:n,c:c,d:keys.map(function(k){return within(REP.tx,"created_at",k,k).reduce(function(a,t){return t.amount_micros*sign>0?a+Math.abs(t.amount_micros)/1e6:a},0)})}};
+var cnt=function(v){return REP.rows.filter(function(x){return stState(x.status)===v}).length};
+var k=[[REP.rows.length,"Total admins"],[cnt("Active"),"Active"],[cnt("Pending"),"Pending"],[money(sum("balance_micros")),"Client balances"],[money(sum("added")),"Money added"],[money(-sum("numspend")),"Number sales"]];
+return card(dates()+'<div class="strip">'+k.map(function(x){return '<div><b>'+x[0]+'</b><br>'+x[1]+'</div>'}).join("")+'</div>'+chart3(ser("Added ($)","#22c55e",1),ser("Deducted ($)","#ef4444",-1),keys))+card("<b>Waiting for approval</b>"+(REP.rows.filter(function(x){return x.status==="pending"}).map(function(x){return "<p>"+esc(x.name)+" "+btn("Activate","co("+Number(x.id)+",{status:'active'})")+"</p>"}).join("")||"<p>Nothing pending</p>"))};
+function chart3(a,b,keys){var m=MODE;MODE="f";var h=chart([a,b],keys);MODE=m;return h}
+var draw3=draw;
+draw=function(){draw3();if(D.role!=="super")return;var m=document.querySelector("main");if(m&&tab==="Admins")m.insertAdjacentHTML("beforeend",(VIEW?dates():"")+adminsView());if(["Dashboard","Admins","Reports"].indexOf(tab)>=0)getRep()};
+SVG.Admins=SVG.Users;
 var H=location.hash.slice(1);if(H){history.replaceState(null,"","/app");var P=new URLSearchParams(H);if(P.get("t")){T=P.get("t");sessionStorage.setItem("t",T)}if(P.get("e"))alert(P.get("e"))}
 T?load():auth();
 </script></body></html>`;
