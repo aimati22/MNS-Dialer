@@ -11,6 +11,116 @@ const CONFIG = {
   }
 };
 
+const DIALER_FIX = String.raw`
+var cur=null,wrap=null,started=false,nextTimer=null,ringTimer=null;
+function beep(freqs,start,len){var o,gn=audioCtx.createGain(),t=audioCtx.currentTime+start;gn.connect(audioCtx.destination);gn.gain.setValueAtTime(0.12,t);gn.gain.setValueAtTime(0.12,t+len-0.03);gn.gain.linearRampToValueAtTime(0,t+len);freqs.forEach(function(f){o=audioCtx.createOscillator();o.frequency.value=f;o.connect(gn);o.start(t);o.stop(t+len)})}
+function playTone(type,key){
+  try{
+    if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==="suspended")audioCtx.resume();
+    if(type==="calling"){beep([600],0,0.09);beep([800],0.12,0.09)}
+    else if(type==="ring")beep([440,480],0,1.2);
+    else if(type==="receive"){beep([523],0,0.12);beep([659],0.12,0.12);beep([784],0.24,0.18)}
+    else if(type==="hangup"){beep([480],0,0.15);beep([360],0.17,0.25)}
+    else if(type==="mute"){if(isMuted){beep([500],0,0.08);beep([300],0.1,0.12)}else{beep([300],0,0.08);beep([500],0.1,0.12)}}
+    else if(type==="key"){var i="123456789*0#".indexOf(key);if(i>=0)beep([[697,770,852,941][Math.floor(i/3)],[1209,1336,1477][i%3]],0,0.16)}
+  }catch(e){}
+}
+function ringOn(){if(ringTimer)return;playTone("ring");ringTimer=setInterval(function(){playTone("ring")},4000)}
+function ringOff(){clearInterval(ringTimer);ringTimer=null}
+function add(x){
+  if(cur){if(cur.answered||cur.rang){cur.call.dtmf(x);playTone("key",x);say("Sent key: "+x,"#4ade80")}return}
+  g("num").value+=x;playTone("key",x);
+}
+document.addEventListener("keydown",function(e){var t=e.target.tagName;if(cur&&!e.repeat&&t!=="INPUT"&&t!=="TEXTAREA"&&/^[0-9*#]$/.test(e.key))add(e.key)});
+function say(t,c){var s=g("st");s.innerText=t;s.style.color=c||"#38bdf8"}
+function e164(v){v=String(v||"").trim();var d=v.replace(/\D/g,"");if(!d)return "";if(v.charAt(0)==="+")return "+"+d;if(d.length===10)return "+1"+d;if(d.length===11&&d.charAt(0)==="0")return "+88"+d;return "+"+d}
+function clock(n){return String(Math.floor(n/60)).padStart(2,"0")+":"+String(n%60).padStart(2,"0")}
+function startTimer(){stopTimer();callSecs=0;g("timer").style.display="block";g("timer").innerText="00:00";timerInt=setInterval(function(){callSecs++;lastCallSecs=callSecs;g("timer").innerText=clock(callSecs)},1000)}
+function stopTimer(){if(timerInt)clearInterval(timerInt);timerInt=null}
+async function startVoice(user){
+  say("Connecting...");g("cbtn").disabled=true;
+  try{var m=await navigator.mediaDevices.getUserMedia({audio:true});m.getTracks().forEach(function(t){t.stop()})}catch(e){say("Microphone blocked. Allow it in the browser, then reload.","#f87171");return}
+  for(var i=0;i<100&&!window.TelnyxWebRTC;i++)await new Promise(function(r){setTimeout(r,100)});
+  if(!window.TelnyxWebRTC){say("Calling library did not load. Reload the page.","#f87171");return}
+  var d=await(await fetch("/api/token",{method:"POST",headers:authHeaders(),body:"{}"})).json();
+  if(d.error){say(d.error,"#f87171");return}
+  cid=d.callerId;rtc=new TelnyxWebRTC.TelnyxRTC({login_token:d.token});rtc.remoteElement="aud";
+  rtc.on("telnyx.ready",function(){g("cbtn").disabled=false;if(!cur&&!wrap)say("● Ready to Call","#4ade80")});
+  rtc.on("telnyx.error",function(e){say("Line error: "+((e&&e.error&&e.error.message)||(e&&e.message)||"connection failed"),"#f87171")});
+  rtc.on("telnyx.socket.close",function(){g("cbtn").disabled=true;say("Disconnected. Reload the page.","#f87171")});
+  rtc.on("telnyx.notification",onCall);
+  rtc.connect();
+}
+function onCall(n){
+  if(n.type==="userMediaError"){say("Microphone error","#f87171");return}
+  if(n.type!=="callUpdate"||!cur||!cur.call||n.call.id!==cur.call.id)return;
+  var s=n.call.state;cur.call=n.call;callObj=n.call;
+  if(s==="ringing")ringOn();else if(s==="early"||s==="active")ringOff();
+  if(s==="ringing"||s==="early"){cur.rang=true;if(!cur.answered)say("📳 Ringing...","#facc15")}
+  else if(s==="active"){if(!cur.answered){cur.answered=true;say("✅ Connected","#4ade80");playTone("receive");startTimer()}}
+  else if(s==="hangup"||s==="destroy")finish(false,n.call.cause||n.call.sipReason||"");
+  else if(!cur.answered&&!cur.rang)say("📞 Calling...");
+}
+function callNow(){
+  if(cur||savingDisp||!rtc||g("cbtn").disabled)return;
+  if(wrap&&!leads.some(function(x){return x.id===wrap.lead}))wrap=null;
+  if(wrap&&!wrap.failed){say("Choose a result for this lead first","#f87171");return}
+  clearTimeout(nextTimer);wrap=null;
+  var lead=leads[activeIdx];
+  if(!g("num").value.trim()&&lead)g("num").value=lead.phone;
+  var dest=e164(g("num").value);
+  if(!dest){say("No number to call","#f87171");return}
+  started=true;callSecs=0;lastCallSecs=0;isDialing=true;g("timer").style.display="block";g("timer").innerText="00:00";
+  cur={lead:lead&&e164(lead.phone)===dest?lead.id:null,answered:false,rang:false};
+  say("📞 Calling "+dest);playTone("calling");
+  try{cur.call=rtc.newCall({destinationNumber:dest,callerNumber:cid,audio:true,video:false});callObj=cur.call}catch(e){cur=null;isDialing=false;say("Call failed: "+e.message,"#f87171")}
+  syncDispButtons();
+}
+function endNow(){
+  if(!cur)return;
+  var c=cur.call;
+  var stop=function(){try{var p=c.hangup();if(p&&p.catch)p.catch(function(){})}catch(e){}};
+  stop();setTimeout(function(){if(c.state!=="hangup"&&c.state!=="destroy")stop()},1500);
+  finish(true,"");
+}
+function finish(byAgent,cause){
+  var c=cur;if(!c)return;ringOff();cur=null;callObj=null;isDialing=false;stopTimer();hangupAt=0;lastCallSecs=c.answered?callSecs:0;callSecs=0;
+  isMuted=false;var mb=g("mbtn");if(mb){mb.innerText="Mute";mb.classList.remove("active")}
+  g("num").value="";playTone("hangup");syncDispButtons();
+  var failed=!c.answered&&!c.rang&&!byAgent;
+  if(c.lead)wrap={lead:c.lead,failed:failed};
+  if(failed)say("Call did not connect"+(cause?": "+cause:"")+". Press Call to retry or choose a result.","#f87171");
+  else say("Call ended · "+clock(lastCallSecs)+(c.lead?" · Choose a result":""),"#facc15");
+}
+function autoOn(){return started&&!isPaused&&g("autoDialChk").checked}
+function dialNext(){
+  clearTimeout(nextTimer);
+  if(cur||wrap||!autoOn())return;
+  if(!leads[activeIdx]){say("Queue finished","#4ade80");return}
+  say("Next call...");
+  nextTimer=setTimeout(function(){if(cur||wrap||!autoOn()||savingDisp||!leads[activeIdx])return;g("num").value=leads[activeIdx].phone;callNow()},1000);
+}
+var baseSave=saveDisposition;
+saveDisposition=async function(status){
+  if(cur){say("Hang up first","#f87171");return}
+  clearTimeout(nextTimer);
+  var id=activeLeadId;
+  await baseSave(status);
+  if(id===null||activeLeadId===id){say("Could not save. Try again.","#f87171");return}
+  wrap=null;g("num").value="";say("● Saved: "+status,"#4ade80");
+  dialNext();
+};
+function togglePause(){
+  isPaused=!isPaused;var b=g("pauseBtn");b.innerText=isPaused?"Resume Auto-Dial":"Pause Auto-Dial";b.className=isPaused?"pause-btn paused":"pause-btn";
+  clearTimeout(nextTimer);
+  if(cur)return;
+  if(wrap&&!wrap.failed){say((isPaused?"⏸ Paused · ":"")+"Choose a result","#facc15");return}
+  say(isPaused?"⏸ Paused":"● Ready to Call",isPaused?"#facc15":"#4ade80");
+  if(!isPaused&&!wrap)dialNext();
+}
+`;
+
 function jsonRes(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
@@ -95,6 +205,7 @@ export default {
       if (!ag || !ag.active) return jsonRes({ error: "Your dialing is paused. Contact the admin." }, 403);
       try {
         const c1 = await (await fetch(GATEWAY + "/credential_connections", { headers: { "Authorization": "Bearer " + apiKey } })).json();
+        if (!c1.data || !c1.data[0]) return jsonRes({ error: "Voice line is not set up (check the API key and SIP connection)" }, 500);
         const c2 = await (await fetch(GATEWAY + "/telephony_credentials", {
           method: "POST",
           headers: { "Authorization": "Bearer " + apiKey, "Content-Type": "application/json" },
@@ -104,7 +215,8 @@ export default {
           method: "POST",
           headers: { "Authorization": "Bearer " + apiKey }
         })).text();
-        return jsonRes({ token: tok, callerId: ag.num || CONFIG.CALLER_ID });
+        if (!/^[\w-]+\.[\w-]+\.[\w-]+$/.test(tok.trim())) return jsonRes({ error: "Voice line rejected the login" }, 500);
+        return jsonRes({ token: tok.trim(), callerId: ag.num || CONFIG.CALLER_ID });
       } catch (e) {
         return jsonRes({ error: "Voice gateway unavailable" }, 500);
       }
@@ -1311,7 +1423,7 @@ export default {
     const workspace = `<div class="wrap" id="workspace" style="display:none">${dialerHtml}${agentShell}${adminShell}</div>`;
 
     return new Response(
-      t("!DOCTYPE html")+t("html")+t("head")+t("meta",'charset="UTF-8"')+t("meta",'name="viewport" content="width=device-width, initial-scale=1.0"')+t("title")+"MNS Dialer + CRM"+e("title")+t("style")+css+e("style")+e("head")+t("body")+loginHtml+workspace+t("audio",'id="aud" autoplay')+e("audio")+t("script")+js+e("script")+e("body")+e("html"),
+      t("!DOCTYPE html")+t("html")+t("head")+t("meta",'charset="UTF-8"')+t("meta",'name="viewport" content="width=device-width, initial-scale=1.0"')+t("title")+"MNS Dialer + CRM"+e("title")+t("style")+css+e("style")+e("head")+t("body")+loginHtml+workspace+t("audio",'id="aud" autoplay')+e("audio")+t("script")+js+DIALER_FIX+e("script")+e("body")+e("html"),
       { headers: { "Content-Type": "text/html;charset=UTF-8", "Cache-Control": "no-store" } }
     );
   }
