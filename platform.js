@@ -46,6 +46,8 @@ async function setup(db) {
     "CREATE TABLE IF NOT EXISTS supers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, email TEXT UNIQUE, password_hash TEXT, password_salt TEXT, active INTEGER NOT NULL DEFAULT 1)",
     "CREATE TABLE IF NOT EXISTS managers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, email TEXT, photo TEXT)",
     "CREATE TABLE IF NOT EXISTS manager_of (company_id INTEGER PRIMARY KEY, manager_id INTEGER)"
+,
+    "CREATE TABLE IF NOT EXISTS mail_images (id TEXT PRIMARY KEY, type TEXT, data TEXT)"
   ].map(q => db.prepare(q)));
 }
 
@@ -120,6 +122,97 @@ const saveFor = async (db, b) => { const u = await db.prepare("SELECT id FROM us
 
 const social = st => Object.fromEntries(["facebook", "skype", "instagram", "telegram", "whatsapp"].map(k => [k, st["social_" + k] || ""]));
 
+const b64 = t => { const u = enc.encode(String(t)); let s = ""; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(s); };
+const clean = v => String(v || "").replace(/[\r\n<>]/g, "").trim();
+const aes = async env => crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", enc.encode("smtp|" + env.SESSION_SECRET)), "AES-GCM", false, ["encrypt", "decrypt"]);
+async function seal(obj, env) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const c = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await aes(env), enc.encode(JSON.stringify(obj)));
+  return hex(iv) + "." + hex(c);
+}
+async function unseal(v, env) {
+  if (!v) return null;
+  const [iv, c] = v.split(".").map(h => new Uint8Array(h.match(/../g).map(x => parseInt(x, 16))));
+  try { return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, await aes(env), c))); } catch (e) { return null; }
+}
+export async function smtpSend(cfg, to, subject, html, connect) {
+  const port = Number(cfg.port), opts = { secureTransport: port === 465 ? "on" : "starttls", allowHalfOpen: false };
+  let sock = connect({ hostname: cfg.host, port }, opts), reader, writer, buf = "";
+  const open = () => { reader = sock.readable.getReader(); writer = sock.writable.getWriter(); };
+  const reply = async () => {
+    for (;;) {
+      const m = buf.match(/^(?:\d{3}-.*\r\n)*(\d{3})(?: .*)?\r\n/);
+      if (m) { buf = buf.slice(m[0].length); return { code: Number(m[1]), text: m[0].trim() }; }
+      let timer;
+      const r = await Promise.race([reader.read(), new Promise((_, no) => { timer = setTimeout(() => no(new Error("Mail server did not answer")), 20000); })]);
+      clearTimeout(timer);
+      if (r.done) throw new Error("Mail server closed the connection");
+      buf += new TextDecoder().decode(r.value);
+    }
+  };
+  const cmd = async (line, want) => {
+    if (line !== null) await writer.write(enc.encode(line + "\r\n"));
+    const r = await reply();
+    if (want && Math.floor(r.code / 100) !== want) throw new Error(r.text.slice(0, 200));
+    return r;
+  };
+  const sent = [], failed = [];
+  try {
+    open();
+    await cmd(null, 2);
+    await cmd("EHLO dialer", 2);
+    if (port !== 465) {
+      await cmd("STARTTLS", 2);
+      reader.releaseLock(); writer.releaseLock();
+      sock = sock.startTls(); open(); buf = "";
+      await cmd("EHLO dialer", 2);
+    }
+    await cmd("AUTH LOGIN", 3); await cmd(b64(cfg.user), 3); await cmd(b64(cfg.pass), 2);
+    const from = clean(cfg.from || cfg.user), head = s => "=?UTF-8?B?" + b64(clean(s).slice(0, 120)) + "?=";
+    for (const address of to) {
+      const rcpt = clean(address);
+      await cmd("MAIL FROM:<" + from + ">", 2);
+      if ((await cmd("RCPT TO:<" + rcpt + ">")).code >= 300) { failed.push(rcpt); await cmd("RSET", 2); continue; }
+      await cmd("DATA", 3);
+      const msg = ["From: " + head(cfg.fromName || from) + " <" + from + ">", "To: <" + rcpt + ">", "Subject: " + head(subject), "Date: " + new Date().toUTCString(),
+        "Message-ID: <" + crypto.randomUUID() + "@" + from.split("@")[1] + ">", "List-Unsubscribe: <mailto:" + from + "?subject=unsubscribe>",
+        "MIME-Version: 1.0", "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: base64", "", b64(html).replace(/.{76}/g, "$&\r\n"), "."].join("\r\n");
+      await cmd(msg, 2); sent.push(rcpt);
+    }
+    await writer.write(enc.encode("QUIT\r\n"));
+  } catch (e) { return { sent, failed, error: e.message }; }
+  finally { try { await sock.close(); } catch (e) {} }
+  return { sent, failed };
+}
+async function mailApi(req, env, db, me, b, url) {
+  const st = await settings(db), cfg = await unseal(st.smtp, env);
+  const people = (await db.prepare("SELECT u.email, c.name, 'Admin' type, CASE c.status WHEN 'pending' THEN 'pending' WHEN 'active' THEN CASE WHEN u.active = 1 THEN 'active' ELSE 'inactive' END ELSE 'inactive' END status FROM users u JOIN companies c ON c.id = u.company_id WHERE u.role = 'admin' "
+    + "UNION ALL SELECT email, name, 'Manager', 'active' FROM managers UNION ALL SELECT email, name, 'Super Admin', CASE WHEN active = 1 THEN 'active' ELSE 'inactive' END FROM supers").all()).results;
+  if (req.method !== "POST") return json({ people, smtp: cfg ? { host: cfg.host, port: cfg.port, user: cfg.user, from: cfg.from, fromName: cfg.fromName, hasPass: true } : {}, main: me.id === 0 });
+  if (b.action === "smtp") {
+    if (me.id !== 0) return fail("Only the main super admin can change mail settings", 403);
+    const c = { host: clean(b.host), port: Number(b.port), user: clean(b.user), pass: String(b.pass || "") || (cfg && cfg.host === clean(b.host) ? cfg.pass : ""), from: clean(b.from), fromName: clean(b.fromName) };
+    if (!c.host || !c.user || !c.pass || (c.port !== 465 && c.port !== 587)) return fail("Enter host, port 465 or 587, username and password");
+    await db.prepare("INSERT OR REPLACE INTO settings (k, v) VALUES ('smtp', ?)").bind(await seal(c, env)).run();
+    return json({ ok: true });
+  }
+  if (b.action === "image") {
+    const m = String(b.data || "").match(/^data:(image\/(?:jpeg|png));base64,([A-Za-z0-9+\/=]{1,400000})$/);
+    if (!m) return fail("Image is too large or not supported");
+    const id = crypto.randomUUID();
+    await db.prepare("INSERT INTO mail_images (id, type, data) VALUES (?,?,?)").bind(id, m[1], m[2]).run();
+    return json({ url: url.origin + "/app/img/" + id });
+  }
+  if (!cfg) return fail("Save your mail settings first");
+  const known = new Set(people.map(p => p.email));
+  const to = b.action === "test" ? [cfg.from || cfg.user] : (Array.isArray(b.to) ? b.to : []).filter(x => known.has(x)).slice(0, 20);
+  if (!to.length) return fail("Choose at least one person");
+  const { connect } = await import("cloudflare:sockets");
+  const r = await smtpSend(cfg, to, b.subject, String(b.html || "").slice(0, 200000), connect);
+  await log(db, "Newsletter: " + r.sent.length + " sent, subject " + clean(b.subject).slice(0, 60));
+  return json(r);
+}
+
 export async function platform(req, env, url) {
   if (url.pathname === "/app") return new Response(PAGE, { headers: { "Content-Type": "text/html; charset=utf-8" } });
   if (!env.DB || !env.SESSION_SECRET || !env.SUPER_ADMIN_PASS) return fail("Server setup missing", 500);
@@ -127,6 +220,11 @@ export async function platform(req, env, url) {
   const b = req.method === "POST" ? await req.json().catch(() => ({})) : {};
   await setup(db);
   await addColumns(db);
+  if (path.startsWith("img/")) {
+    const im = await db.prepare("SELECT type, data FROM mail_images WHERE id = ?").bind(path.slice(4)).first();
+    if (!im) return new Response("Not found", { status: 404 });
+    return new Response(Uint8Array.from(atob(im.data), c => c.charCodeAt(0)), { headers: { "Content-Type": im.type, "Cache-Control": "public, max-age=31536000" } });
+  }
 
   if (url.pathname === "/app/terms") return doc("Terms & Conditions", "Draft. You must follow all calling, consent and Do Not Call laws. Spam, fraud and robocalls are forbidden and accounts may be suspended. Balances are prepaid.");
   if (url.pathname === "/app/privacy") return doc("Privacy Policy", "Draft. We store your account, lead and usage data only to run the service. We do not sell it.");
@@ -246,6 +344,7 @@ export async function platform(req, env, url) {
       const ledger = await db.prepare("SELECT id, company_id, type, amount_micros, created_at FROM transactions ORDER BY id").all();
       return json({ rows: rows.results, gone: gone.results, tx: ledger.results });
     }
+    if (path === "mail") return mailApi(req, env, db, me, b, url);
     if (path === "team") {
       const st2 = await settings(db);
       if (req.method !== "POST") {
@@ -471,6 +570,8 @@ header{display:flex;gap:8px;align-items:center;position:relative;margin-bottom:1
 .shell nav{width:230px}.shell nav h2{margin:28px 0 24px;font-size:19px}.shell nav h2 img{width:104px;height:104px}.me{display:flex;flex-direction:column;align-items:center;gap:5px;font-size:14px}.me img{width:96px;height:96px;border-radius:50%}.soc{display:flex;gap:8px;margin-top:6px}.soc a{width:34px;height:34px;border-radius:50%;background:#ec4899;color:#fff!important;display:flex;align-items:center;justify-content:center;text-decoration:none;font-weight:700}
 .mini nav{width:58px}.mini nav h2 img{width:34px;height:34px}.mini .me{display:none}
 .ch{max-height:none!important}.ch text{font-size:11px!important}.shell nav button.sub{padding:6px 18px 6px 46px;font-size:12px}.idc a{text-decoration:none}.shell input.ide{width:90px;display:inline-block}.ct .cp{width:130px;flex:none}.ct .cpl{width:280px;right:auto}.two .card{min-width:0}
+#ed{grid-column:1/-1;min-height:260px;border:1px solid #d1d5db;border-radius:6px;padding:14px;outline:none;font-size:15px}#ed img{max-width:100%}.tool{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px;align-items:center}.tool button{margin:0;background:#eef2f7!important;color:#334155}.tool select{width:auto}.tool label{margin:0}.tool input[type=color]{width:34px;padding:0;vertical-align:middle}
+.up{border:1px dashed #cbd5e1;border-radius:6px;padding:8px}.in{display:inline-block;margin-right:14px}.people{grid-column:1/-1;max-height:220px;overflow:auto;border:1px solid #eee;border-radius:6px;padding:4px 10px}
 </style></head><body><div id="app"></div><script>
 var app=document.getElementById("app"),T=sessionStorage.getItem("t")||localStorage.getItem("t"),D,tab="Dashboard";
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return "&#"+c.charCodeAt(0)+";"})}
@@ -765,6 +866,32 @@ var draw5=draw;
 draw=function(){draw5();var nav=document.querySelector("nav");if(!nav||D.role!=="super")return;if((tab==="Dashboard"||tab==="Reports")&&!T4)getT();
 nav.querySelectorAll('button[title="Settings"],button[title="Profile"]').forEach(function(x){x.remove()});
 var r=nav.querySelector('button[title="Reports"]');if(r&&tab==="Reports")r.insertAdjacentHTML("afterend",["Admins","Managers","Super Admins","Payments"].map(function(x){return '<button class="sub'+(x===RSUB?" on":"")+'" onclick="RSUB=\''+x+'\';draw()">'+x+' report</button>'}).join(""))};
+var MAIL=null,NL={subject:"",title:"",logo:"",banner:"",body:"",foot:"",footimg:"",types:{Admin:1},status:"all",off:{}};
+async function getMail(){var r=await api("mail");if(r){MAIL=r;draw()}}
+function who(){return MAIL.people.filter(function(p){return NL.types[p.type]&&(NL.status==="all"||p.status===NL.status)})}
+function chosen(){var seen={};return who().filter(function(p){var ok=!NL.off[p.email]&&!seen[p.email];seen[p.email]=1;return ok}).map(function(p){return p.email})}
+function fmt(c,v){document.getElementById("ed").focus();document.execCommand(c,false,v||null);NL.body=document.getElementById("ed").innerHTML}
+function tb(t,c,tip){return '<button type="button" title="'+tip+'" onmousedown="event.preventDefault()" onclick="fmt(\''+c+'\')">'+t+'</button>'}
+function upload(f,cb){var i=new Image();i.onload=async function(){var w=Math.min(600,i.width),c=document.createElement("canvas");c.width=w;c.height=i.height*w/i.width;var x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,c.width,c.height);x.drawImage(i,0,0,c.width,c.height);var r=await api("mail",{action:"image",data:c.toDataURL("image/jpeg",.82)});if(r)cb(r.url)};i.src=URL.createObjectURL(f)}
+function setImg(k,f){upload(f,function(u){NL[k]=u;draw()})}
+function bodyImg(f){upload(f,function(u){fmt("insertImage",u)})}
+function addLink(){var u=prompt("Link address","https://");if(u)fmt("createLink",u)}
+function pickImg(k,t){return '<label class="up">'+t+(NL[k]?' ✓ <a href="#" onclick="NL.'+k+'=\'\';draw();return false">remove</a>':"")+'<input type="file" accept="image/*" onchange="setImg(\''+k+'\',this.files[0])"></label>'}
+function html(){var img=function(u,w){return u?'<img src="'+u+'" width="'+w+'" style="max-width:100%;display:block;margin:0 auto">':""};
+return '<div style="background:#f3f4f6;padding:20px"><div style="max-width:600px;margin:auto;background:#fff;font-family:Arial,sans-serif;color:#222">'+(NL.logo||NL.title?'<div style="padding:18px;text-align:center">'+img(NL.logo,120)+'<h2 style="margin:8px 0 0">'+esc(NL.title)+'</h2></div>':"")+img(NL.banner,600)+'<div style="padding:24px;font-size:15px;line-height:1.6">'+NL.body+'</div><div style="padding:18px;text-align:center;font-size:12px;color:#777;border-top:1px solid #eee">'+img(NL.footimg,160)+'<p>'+esc(NL.foot).replace(/\n/g,"<br>")+'</p></div></div></div>'}
+function preview(){modal("Preview",'<iframe sandbox style="width:100%;height:60vh;border:0;grid-column:1/-1"></iframe>');document.querySelector("#md iframe").srcdoc=html()}
+function smtpForm(){var s=MAIL.smtp;return card("<h3>Mail account (SMTP)</h3><select onchange=\"preset(this.value)\"><option value=''>Choose provider (or type your own)</option><option value='smtp.gmail.com|465'>Gmail</option><option value='smtp.mail.me.com|587'>Apple iCloud</option><option value='smtp.office365.com|587'>Microsoft 365 (work or school)</option></select>"+[["mh","SMTP host",s.host],["mp","Port (465 or 587)",s.port],["mu","Username (your email)",s.user],["mf","From email (optional)",s.from],["mn","From name",s.fromName]].map(function(x){return '<input id="'+x[0]+'" placeholder="'+x[1]+'" value="'+esc(x[2])+'">'}).join("")+inp("mw",s.hasPass?"Password saved (leave empty to keep)":"App password / SMTP password","password")+btn("Save mail settings","saveSmtp()")+btn("Send test to myself","mailTest()","gray"))}
+function preset(v){if(!v)return;var a=v.split("|");document.getElementById("mh").value=a[0];document.getElementById("mp").value=a[1]}
+async function saveSmtp(){if(await api("mail",{action:"smtp",host:val("mh"),port:val("mp"),user:val("mu"),from:val("mf"),fromName:val("mn"),pass:val("mw")})){alert("Saved");getMail()}}
+async function mailTest(){var r=await api("mail",{action:"test",subject:NL.subject||"Test email",html:html()});if(r)alert(r.error?"Failed: "+r.error:"Test sent. Check your inbox.")}
+async function mailSend(){var to=chosen();if(!NL.subject||!NL.body)return alert("Write a subject and a message");if(!to.length)return alert("Choose at least one person");if(!confirm("Send to "+to.length+" people?"))return;var ok=0,bad=0;for(var i=0;i<to.length;i+=20){var r=await api("mail",{action:"send",to:to.slice(i,i+20),subject:NL.subject,html:html()});if(!r)break;ok+=r.sent.length;bad+=r.failed.length;if(r.error){alert("Stopped: "+r.error);break}}alert("Sent: "+ok+(bad?", rejected: "+bad:""))}
+function newsView(){if(!MAIL){getMail();return card("Loading...")}
+var box=function(k,p){return '<input placeholder="'+p+'" value="'+esc(NL[k])+'" oninput="NL.'+k+'=this.value">'};
+var bar='<div class="tool">'+tb("<b>B</b>","bold","Bold")+tb("<i>I</i>","italic","Italic")+tb("<u>U</u>","underline","Underline")+tb("• List","insertUnorderedList","Bullets")+tb("1. List","insertOrderedList","Numbers")+tb("⇤","justifyLeft","Left")+tb("↔","justifyCenter","Center")+tb("⇥","justifyRight","Right")+'<select onchange="fmt(\'fontSize\',this.value);this.value=\'\'"><option value="">Size</option><option value="2">Small</option><option value="3">Normal</option><option value="5">Large</option><option value="6">Heading</option></select><label>Text <input type="color" onchange="fmt(\'foreColor\',this.value)"></label><label>Highlight <input type="color" value="#ffff00" onchange="fmt(\'hiliteColor\',this.value)"></label><button type="button" onmousedown="event.preventDefault()" onclick="addLink()">🔗 Link</button><label>Photo <input type="file" accept="image/*" onchange="bodyImg(this.files[0])"></label></div>';
+var aud=["Admin","Manager","Super Admin"].map(function(t){return '<label class="in"><input type="checkbox"'+(NL.types[t]?" checked":"")+' onchange="NL.types[\''+t+'\']=this.checked;draw()"> '+t+'s</label>'}).join("")+'<select onchange="NL.status=this.value;draw()">'+["all","active","inactive","pending"].map(function(x){return '<option value="'+x+'"'+(x===NL.status?" selected":"")+'>'+x.charAt(0).toUpperCase()+x.slice(1)+'</option>'}).join("")+'</select><div class="people">'+who().map(function(p){return '<label><input type="checkbox" data-e="'+esc(p.email)+'"'+(NL.off[p.email]?"":" checked")+' onchange="NL.off[this.dataset.e]=!this.checked"> '+esc(p.name)+' <small>'+esc(p.email)+' · '+p.type+' · '+p.status+'</small></label>'}).join("")+'</div>'+btn("Select all","pickAll(false)","gray")+btn("Clear","pickAll(true)","gray");
+return (MAIL.main?smtpForm():"")+card("<h3>Header</h3>"+box("subject","Email subject")+box("title","Header title")+pickImg("logo","Header logo")+pickImg("banner","Banner photo"))+card("<h3>Message</h3>"+bar+'<div id="ed" contenteditable="true" oninput="NL.body=this.innerHTML">'+NL.body+'</div>')+card("<h3>Footer</h3><textarea rows='3' placeholder='Footer text: company, address, contact' oninput='NL.foot=this.value'>"+esc(NL.foot)+"</textarea>"+pickImg("footimg","Footer photo"))+card("<h3>Send to</h3>"+aud)+btn("Preview","preview()","gray")+btn("Send newsletter","mailSend()")}
+function pickAll(off){who().forEach(function(p){NL.off[p.email]=off});draw()}
+var page6=page;page=function(){return tab==="Newsletter"?newsView():page6()};
 var H=location.hash.slice(1);if(H){history.replaceState(null,"","/app");var P=new URLSearchParams(H);if(P.get("t")){T=P.get("t");sessionStorage.setItem("t",T)}if(P.get("e"))alert(P.get("e"))}
 T?load():auth();
 </script></body></html>`;
